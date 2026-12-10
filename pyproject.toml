@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jumonji"
+version = "0.0.1"
+description = "Placeholder to reserve the name. Code coming soon."
+readme = "README.md"
+requires-python = ">=3.8"
+authors = [{ name = "kactlabs" }]
+
+[tool.setuptools]
+packages = ["jumonji"]
