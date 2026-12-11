@@ -467,6 +467,53 @@ class TestUpdate:
             coll.update_many({}, {"$set": {"tags.$[x]": 1}}, array_filters=[{"x": 1}])
 
 
+class TestBulkWrite:
+    def test_result_counts(self, client: JumonjiClient[Any]) -> None:
+        c = client.db.c
+        c.insert_many([{"_id": 1, "a": 1}, {"_id": 2, "a": 2}])
+        result = c.bulk_write(
+            [
+                jumonji.InsertOne({"_id": 3}),
+                jumonji.UpdateMany({}, {"$set": {"z": 1}}),
+                jumonji.ReplaceOne({"_id": 9}, {"a": 9}, upsert=True),
+                jumonji.DeleteOne({"_id": 3}),
+            ]
+        )
+        assert isinstance(result, jumonji.BulkWriteResult)
+        assert (result.inserted_count, result.matched_count, result.modified_count) == (1, 3, 3)
+        assert (result.deleted_count, result.upserted_count, result.upserted_ids) == (1, 1, {2: 9})
+
+    def test_client_side_validation_runs_before_any_write(self, client: JumonjiClient[Any]) -> None:
+        c = client.db.c
+        with pytest.raises(ValueError, match=r"only works with \$ operators"):
+            c.bulk_write([jumonji.InsertOne({"_id": 1}), jumonji.UpdateOne({}, {"a": 1})])
+        assert c.count_documents({}) == 0
+        with pytest.raises(TypeError, match="requests must be a list"):
+            c.bulk_write((jumonji.InsertOne({}),))  # type: ignore[arg-type]
+        with pytest.raises(InvalidOperation, match="No operations to execute"):
+            c.bulk_write([])
+        with pytest.raises(TypeError, match="is not a valid request"):
+            c.bulk_write([{"insertOne": {}}])  # type: ignore[list-item]
+        with pytest.raises(TypeError):
+            jumonji.DeleteOne(5)  # type: ignore[arg-type]
+
+    def test_insert_one_request_adds_id(self, client: JumonjiClient[Any]) -> None:
+        doc: dict[str, Any] = {"a": 1}
+        client.db.c.bulk_write([jumonji.InsertOne(doc)])
+        assert isinstance(doc["_id"], ObjectId)
+
+    def test_unsupported_request_options(self, client: JumonjiClient[Any]) -> None:
+        with pytest.raises(UnsupportedFeature) as excinfo:
+            client.db.c.bulk_write([jumonji.UpdateOne({}, {"$set": {"a": 1}}, hint="_id_")])
+        assert excinfo.value.spec_id == "J12"
+
+    def test_operation_repr_and_equality(self) -> None:
+        assert repr(jumonji.DeleteOne({"a": 1})) == "DeleteOne({'a': 1}, None, None)"
+        assert jumonji.UpdateOne({"a": 1}, {"$set": {"b": 1}}) == jumonji.UpdateOne(
+            {"a": 1}, {"$set": {"b": 1}}
+        )
+
+
 class TestDelete:
     def test_delete_one_and_many(self, coll: Any) -> None:
         assert coll.delete_one({"tags": "fruit"}).deleted_count == 1
@@ -534,9 +581,7 @@ class TestIndexes:
         c.drop_index("a_1")
         c.drop_index([("b", 1)])
         assert list(c.index_information()) == ["_id_"]
-        with pytest.raises(OperationFailure) as missing:
-            c.drop_index("zzz")
-        assert missing.value.code == 27
+        c.drop_index("zzz")  # mongod 9.0: dropping a missing index is a no-op
         with pytest.raises(OperationFailure) as id_index:
             c.drop_index("_id_")
         assert id_index.value.code == 72

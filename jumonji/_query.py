@@ -18,7 +18,8 @@ from jumonji._compare import (
     type_rank,
     values_equal,
 )
-from jumonji.errors import OperationFailure, UnsupportedFeature
+from jumonji._codes import command_failure
+from jumonji.errors import UnsupportedFeature
 
 Predicate = Callable[[Mapping[str, Any]], bool]
 SortSpec = list[tuple[str, int]]
@@ -97,9 +98,9 @@ def compile_filter(spec: Mapping[str, Any]) -> Predicate:
 def _compile_top_level(operator: str, argument: Any) -> list[Predicate]:
     if operator in ("$and", "$or", "$nor"):
         if not isinstance(argument, list) or not argument:
-            raise OperationFailure(f"{operator} argument must be a non-empty array", 2)
+            raise command_failure(2, f"{operator} argument must be a non-empty array")
         if not all(isinstance(entry, Mapping) for entry in argument):
-            raise OperationFailure(f"{operator} argument's entries must be objects", 2)
+            raise command_failure(2, f"{operator} argument's entries must be objects")
         subs = [compile_filter(entry) for entry in argument]
         if operator == "$and":
             return [lambda doc: all(p(doc) for p in subs)]
@@ -115,8 +116,8 @@ def _raise_unknown(operator: str, top_level: bool = False) -> NoReturn:
     if operator in _UNSUPPORTED_QUERY_OPERATORS:
         raise UnsupportedFeature(f"query operator {operator}", _UNSUPPORTED_QUERY_OPERATORS[operator])
     if top_level:
-        raise OperationFailure(f"unknown top level operator: {operator}", 2)
-    raise OperationFailure(f"unknown operator: {operator}", 2)
+        raise command_failure(2, f"unknown top level operator: {operator}")
+    raise command_failure(2, f"unknown operator: {operator}")
 
 
 def _is_operator_document(condition: Any) -> bool:
@@ -138,7 +139,7 @@ def _compile_field(path: str, condition: Any) -> Predicate:
 def _compile_operators(parts: list[str], operators: Mapping[str, Any]) -> Predicate:
     predicates: list[Predicate] = []
     if "$options" in operators and "$regex" not in operators:
-        raise OperationFailure("$options needs a $regex", 2)
+        raise command_failure(2, "$options needs a $regex")
     for operator, argument in operators.items():
         if operator == "$eq":
             predicates.append(_eq_predicate(parts, argument))
@@ -148,7 +149,7 @@ def _compile_operators(parts: list[str], operators: Mapping[str, Any]) -> Predic
             predicates.append(_range_predicate(parts, operator, argument))
         elif operator in ("$in", "$nin"):
             if not isinstance(argument, list):
-                raise OperationFailure(f"{operator} needs an array", 2)
+                raise command_failure(2, f"{operator} needs an array")
             in_pred = _in_predicate(parts, argument)
             if operator == "$in":
                 predicates.append(in_pred)
@@ -233,12 +234,12 @@ def _not_predicate(parts: list[str], argument: Any) -> Predicate:
         inner = _regex_predicate(parts, argument)
     elif isinstance(argument, Mapping):
         if not argument:
-            raise OperationFailure("$not cannot be empty", 2)
+            raise command_failure(2, "$not cannot be empty")
         if not _is_operator_document(argument):
-            raise OperationFailure(f"unknown operator: {next(iter(argument))}", 2)
+            raise command_failure(2, f"unknown operator: {next(iter(argument))}")
         inner = _compile_operators(parts, argument)
     else:
-        raise OperationFailure("$not needs a regex or a document", 2)
+        raise command_failure(2, "$not needs a regex or a document")
     return lambda doc: not inner(doc)
 
 
@@ -248,13 +249,13 @@ def _build_regex(pattern: Any, options: Any) -> re.Pattern[str]:
         flags = pattern.flags & ~re.UNICODE
         pattern = pattern.pattern
     elif not isinstance(pattern, str):
-        raise OperationFailure("$regex has to be a string", 2)
+        raise command_failure(2, "$regex has to be a string")
     if options is not None:
         if not isinstance(options, str):
-            raise OperationFailure("$options has to be a string", 2)
+            raise command_failure(2, "$options has to be a string")
         for flag in options:
             if flag not in _REGEX_FLAGS:
-                raise OperationFailure(f"invalid flag in regex options: {flag}", 51108)
+                raise command_failure(51108, f" invalid flag in regex options: {flag}")
             flags |= _REGEX_FLAGS[flag]
     return re.compile(pattern, flags)
 
@@ -273,11 +274,11 @@ def _regex_predicate(parts: list[str], pattern: re.Pattern[str]) -> Predicate:
 
 def _size_predicate(parts: list[str], size: Any) -> Predicate:
     if isinstance(size, bool) or not isinstance(size, (int, float)):
-        raise OperationFailure("$size needs a number", 2)
+        raise command_failure(2, "$size needs a number")
     if isinstance(size, float) and not size.is_integer():
-        raise OperationFailure("$size must be a whole number", 2)
+        raise command_failure(2, "$size must be a whole number")
     if size < 0:
-        raise OperationFailure("$size may not be negative", 2)
+        raise command_failure(2, "$size may not be negative")
     wanted = int(size)
     return lambda doc: any(
         isinstance(v, list) and len(v) == wanted for v in resolve(doc, parts)
@@ -286,7 +287,7 @@ def _size_predicate(parts: list[str], size: Any) -> Predicate:
 
 def _all_predicate(parts: list[str], values: Any) -> Predicate:
     if not isinstance(values, list):
-        raise OperationFailure("$all needs an array", 2)
+        raise command_failure(2, "$all needs an array")
     for value in values:
         if _is_operator_document(value):
             raise UnsupportedFeature("$all with $elemMatch", "J03")
@@ -328,12 +329,8 @@ def compile_projection(spec: Mapping[str, Any] | Iterable[str] | None) -> Projec
     for field, flag in fields.items():
         if flag != inclusion:
             if inclusion:
-                raise OperationFailure(
-                    f"Cannot do exclusion on field {field} in inclusion projection", 31254
-                )
-            raise OperationFailure(
-                f"Cannot do inclusion on field {field} in exclusion projection", 31253
-            )
+                raise command_failure(31254, f"Cannot do exclusion on field {field} in inclusion projection")
+            raise command_failure(31253, f"Cannot do inclusion on field {field} in exclusion projection")
     tree = _projection_tree(list(fields))
     if inclusion:
         return _inclusion_projector(tree, include_id)
@@ -351,7 +348,7 @@ def _projection_tree(paths: list[str]) -> dict[str, Any]:
             last = index == len(parts) - 1
             existing = node.get(part)
             if existing is True or (last and existing is not None):
-                raise OperationFailure(f"Path collision at {path}", 31250)
+                raise command_failure(31250, f"Path collision at {path}")
             if last:
                 node[part] = True
             else:

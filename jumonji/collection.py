@@ -2,35 +2,64 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, MutableMapping
+import uuid
+from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING, Any, Generic, NoReturn, TypeVar
 
-from jumonji._compare import hashable, values_equal
+from jumonji._codes import (
+    ILLEGAL_OPERATION,
+    INDEX_KEY_SPECS_CONFLICT,
+    INDEX_OPTIONS_CONFLICT,
+    INVALID_INDEX_SPECIFICATION_OPTION,
+    INVALID_OPTIONS,
+    NAMESPACE_EXISTS,
+    NAMESPACE_NOT_FOUND,
+    WriteFailure,
+    command_failure,
+)
 from jumonji._query import compile_filter, resolve
 from jumonji._store import ID_INDEX_NAME, CollectionData, IndexSpec
-from jumonji._update import (
-    apply_update,
-    upsert_seed,
-    validate_replacement,
-    validate_update_spec,
-)
+from jumonji._update import validate_replacement, validate_update_spec
 from jumonji._values import Document, copy_value, decode_value, encode_document
+from jumonji._writes import (
+    BulkOp,
+    execute_delete,
+    execute_insert,
+    execute_update,
+    prepare_insert,
+    run_bulk,
+)
 from jumonji.cursor import CommandCursor, Cursor, index_list, sort_unique
 from jumonji.errors import (
     BulkWriteError,
     InvalidName,
+    InvalidOperation,
     OperationFailure,
     UnsupportedFeature,
-    WriteError,
 )
-from jumonji.objectid import ObjectId
-from jumonji.results import DeleteResult, InsertManyResult, InsertOneResult, UpdateResult
+from jumonji.operations import (
+    DeleteMany,
+    DeleteOne,
+    InsertOne,
+    ReplaceOne,
+    UpdateMany,
+    UpdateOne,
+    WriteOp,
+)
+from jumonji.results import (
+    BulkWriteResult,
+    DeleteResult,
+    InsertManyResult,
+    InsertOneResult,
+    UpdateResult,
+)
 
 if TYPE_CHECKING:
     from jumonji.database import Database
 
 _DocumentType = TypeVar("_DocumentType", bound=MutableMapping[str, Any])
+_T = TypeVar("_T")
 
 _MAPPING_TYPE_ERROR = (
     "must be an instance of dict, bson.son.SON, or any other type that inherits from "
@@ -207,22 +236,18 @@ class Collection(Generic[_DocumentType]):
         client = self.__database.client
         return decode_value(value, client._document_class, client._tz_aware)
 
-    # ---- inserts
+    # ---- write execution helpers
 
-    @staticmethod
-    def _prepare_insert(document: Any) -> Document:
-        _check_mapping("document", document)
-        if "_id" not in document:
-            if isinstance(document, MutableMapping):
-                document["_id"] = ObjectId()
-            else:
-                raise TypeError("document must be mutable so Jumonji can add an _id field")
-        stored = encode_document(document)
-        _id = stored.pop("_id")
-        if isinstance(_id, list):
-            raise WriteError("The '_id' value cannot be of type array", 53,
-                             {"code": 53, "errmsg": "The '_id' value cannot be of type array"})
-        return {"_id": _id, **stored}
+    def _write(self, fn: Callable[[], _T]) -> _T:
+        """Run one write under the store lock, raising mongod's single-write error shape."""
+        with self._lock():
+            self.__database.client._check_open()
+            try:
+                return fn()
+            except WriteFailure as failure:
+                raise failure.to_exception() from None
+
+    # ---- inserts
 
     def insert_one(
         self,
@@ -232,10 +257,8 @@ class Collection(Generic[_DocumentType]):
         comment: Any | None = None,
     ) -> InsertOneResult:
         _reject_common(session=session)
-        stored = self._prepare_insert(document)
-        with self._lock():
-            self.__database.client._check_open()
-            self._ensure_data().insert(stored)
+        stored = prepare_insert(document)
+        self._write(lambda: execute_insert(self._ensure_data, stored))
         return InsertOneResult(document["_id"], True)
 
     def insert_many(
@@ -253,40 +276,15 @@ class Collection(Generic[_DocumentType]):
             or isinstance(documents, (str, bytes))
         ):
             raise TypeError("documents must be a non-empty list")
-        prepared = [self._prepare_insert(doc) for doc in documents]
-        if not prepared:
+        originals = list(documents)
+        ops = [
+            BulkOp(index=i, kind="insert", op_echo=doc, doc=prepare_insert(doc))
+            for i, doc in enumerate(originals)
+        ]
+        if not ops:
             raise TypeError("documents must be a non-empty list")
-        inserted_ids = [doc["_id"] for doc in prepared]
-        write_errors: list[dict[str, Any]] = []
-        n_inserted = 0
-        with self._lock():
-            self.__database.client._check_open()
-            data = self._ensure_data()
-            for index, doc in enumerate(prepared):
-                try:
-                    data.insert(doc)
-                    n_inserted += 1
-                except WriteError as exc:
-                    error = dict(exc.details or {})
-                    error["index"] = index
-                    error["op"] = doc
-                    write_errors.append(error)
-                    if ordered:
-                        break
-        if write_errors:
-            raise BulkWriteError(
-                {
-                    "writeErrors": write_errors,
-                    "writeConcernErrors": [],
-                    "nInserted": n_inserted,
-                    "nUpserted": 0,
-                    "nMatched": 0,
-                    "nModified": 0,
-                    "nRemoved": 0,
-                    "upserted": [],
-                }
-            )
-        return InsertManyResult(inserted_ids, True)
+        self._run_bulk(ops, ordered)
+        return InsertManyResult([doc["_id"] for doc in originals], True)
 
     # ---- updates
 
@@ -302,65 +300,23 @@ class Collection(Generic[_DocumentType]):
         if not isinstance(upsert, bool):
             raise TypeError("upsert must be True or False")
         spec = encode_document(filter)
-        predicate = compile_filter(spec)
-        encoded_update = encode_document(update)
-        matched = modified = 0
-        upserted_id: Any = None
-        with self._lock():
-            self.__database.client._check_open()
-            data = self._data()
-            if data is not None:
-                for doc_key, doc in data.iter_docs():
-                    if not predicate(doc):
-                        continue
-                    matched += 1
-                    if replacement:
-                        new = self._replacement_doc(doc, encoded_update)
-                    else:
-                        new = apply_update(doc, encoded_update, is_insert=False)
-                    if not values_equal(new, doc):
-                        data.replace(doc_key, new)
-                        modified += 1
-                    if not multi:
-                        break
-            if matched == 0 and upsert:
-                new = self._upsert_doc(spec, encoded_update, replacement)
-                self._ensure_data().insert(new)
-                upserted_id = new["_id"]
-        raw: dict[str, Any] = {
-            "n": matched if upserted_id is None else 1,
-            "nModified": modified,
-            "ok": 1.0,
-            "updatedExisting": matched > 0,
-        }
-        if upserted_id is not None:
-            raw["upserted"] = self._decode_value(upserted_id)
-        return UpdateResult(raw, True)
-
-    @staticmethod
-    def _replacement_doc(doc: Document, replacement: Document) -> Document:
-        if "_id" in replacement and hashable(replacement["_id"]) != hashable(doc["_id"]):
-            message = (
-                "After applying the update, the (immutable) field '_id' was found to have "
-                f"been altered to _id: {replacement['_id']!r}"
+        encoded = encode_document(update)
+        outcome = self._write(
+            lambda: execute_update(
+                self._data,
+                self._ensure_data,
+                spec,
+                encoded,
+                multi=multi,
+                upsert=upsert,
+                replacement=replacement,
             )
-            raise WriteError(message, 66, {"code": 66, "errmsg": message, "index": 0})
-        body = {k: copy_value(v) for k, v in replacement.items() if k != "_id"}
-        return {"_id": doc["_id"], **body}
-
-    @staticmethod
-    def _upsert_doc(spec: Document, update: Document, replacement: bool) -> Document:
-        seed = upsert_seed(spec)
-        if replacement:
-            new = {k: copy_value(v) for k, v in update.items()}
-            if "_id" not in new and "_id" in seed:
-                new["_id"] = seed["_id"]
-        else:
-            new = apply_update(seed, update, is_insert=True)
-        if "_id" not in new:
-            new["_id"] = ObjectId()
-        _id = new.pop("_id")
-        return {"_id": _id, **new}
+        )
+        raw: dict[str, Any] = {"n": 1 if outcome.upserted else outcome.matched}
+        if outcome.upserted:
+            raw["upserted"] = self._decode_value(outcome.upserted_id)
+        raw.update({"nModified": outcome.modified, "ok": 1.0, "updatedExisting": outcome.matched > 0})
+        return UpdateResult(raw, True)
 
     def update_one(
         self,
@@ -420,18 +376,8 @@ class Collection(Generic[_DocumentType]):
 
     def _delete(self, filter: Any, multi: bool) -> DeleteResult:
         _check_mapping("filter", filter)
-        predicate = compile_filter(encode_document(filter))
-        deleted = 0
-        with self._lock():
-            self.__database.client._check_open()
-            data = self._data()
-            if data is not None:
-                for doc_key, doc in data.iter_docs():
-                    if predicate(doc):
-                        data.delete(doc_key)
-                        deleted += 1
-                        if not multi:
-                            break
+        spec = encode_document(filter)
+        deleted = self._write(lambda: execute_delete(self._data, spec, multi=multi))
         return DeleteResult({"n": deleted, "ok": 1.0}, True)
 
     def delete_one(
@@ -457,6 +403,80 @@ class Collection(Generic[_DocumentType]):
     ) -> DeleteResult:
         _reject_common(session, collation, hint, let)
         return self._delete(filter, multi=True)
+
+    # ---- bulk writes
+
+    def _run_bulk(self, ops: list[BulkOp], ordered: bool) -> dict[str, Any]:
+        with self._lock():
+            self.__database.client._check_open()
+            result = run_bulk(self._data, self._ensure_data, ops, ordered, self._decode_value)
+        if result["writeErrors"]:
+            raise BulkWriteError(result)
+        return result
+
+    @staticmethod
+    def _bulk_op(index: int, request: Any) -> BulkOp:
+        """Client-side validation PyMongo performs when a request is added to a bulk."""
+        if isinstance(request, InsertOne):
+            return BulkOp(index, "insert", request._doc, doc=prepare_insert(request._doc))
+        if isinstance(request, (UpdateOne, UpdateMany)):
+            _reject_common(
+                collation=request._collation,
+                hint=request._hint,
+                array_filters=request._array_filters,
+                sort=request._sort,
+            )
+            validate_update_spec(request._doc)
+            assert isinstance(request._doc, Mapping)
+            upsert = bool(request._upsert)
+            echo = {"q": request._filter, "u": request._doc, "multi": request.multi, "upsert": upsert}
+            return BulkOp(
+                index,
+                "update",
+                echo,
+                spec=encode_document(request._filter),
+                update=encode_document(request._doc),
+                multi=request.multi,
+                upsert=upsert,
+            )
+        if isinstance(request, ReplaceOne):
+            _reject_common(collation=request._collation, hint=request._hint, sort=request._sort)
+            validate_replacement(request._doc)
+            upsert = bool(request._upsert)
+            echo = {"q": request._filter, "u": request._doc, "multi": False, "upsert": upsert}
+            return BulkOp(
+                index,
+                "update",
+                echo,
+                spec=encode_document(request._filter),
+                update=encode_document(request._doc),
+                upsert=upsert,
+                replacement=True,
+            )
+        if isinstance(request, (DeleteOne, DeleteMany)):
+            _reject_common(collation=request._collation, hint=request._hint)
+            echo = {"q": request._filter, "limit": 0 if request.multi else 1}
+            return BulkOp(
+                index, "delete", echo, spec=encode_document(request._filter), multi=request.multi
+            )
+        raise TypeError(f"{request!r} is not a valid request")
+
+    def bulk_write(
+        self,
+        requests: Sequence[WriteOp],
+        ordered: bool = True,
+        bypass_document_validation: bool | None = None,
+        session: Any | None = None,
+        comment: Any | None = None,
+        let: Mapping[str, Any] | None = None,
+    ) -> BulkWriteResult:
+        _reject_common(session=session, let=let)
+        if not isinstance(requests, list):
+            raise TypeError("requests must be a list")
+        ops = [self._bulk_op(index, request) for index, request in enumerate(requests)]
+        if not ops:
+            raise InvalidOperation("No operations to execute")
+        return BulkWriteResult(self._run_bulk(ops, ordered), True)
 
     # ---- reads
 
@@ -485,8 +505,8 @@ class Collection(Generic[_DocumentType]):
         limit = kwargs.pop("limit", 0)
         kwargs.pop("maxTimeMS", None)
         if kwargs:
-            raise OperationFailure(
-                f"BSON field 'count_documents.{next(iter(kwargs))}' is an unknown field.", 40415
+            raise command_failure(
+                40415, f"BSON field 'aggregate.{next(iter(kwargs))}' is an unknown field."
             )
         cursor = self.find(filter, skip=skip, limit=limit, projection={"_id": 1})
         return sum(1 for _ in cursor)
@@ -494,9 +514,7 @@ class Collection(Generic[_DocumentType]):
     def estimated_document_count(self, comment: Any | None = None, **kwargs: Any) -> int:
         kwargs.pop("maxTimeMS", None)
         if kwargs:
-            raise OperationFailure(
-                f"BSON field 'count.{next(iter(kwargs))}' is an unknown field.", 40415
-            )
+            raise command_failure(40415, f"BSON field 'count.{next(iter(kwargs))}' is an unknown field.")
         with self._lock():
             self.__database.client._check_open()
             data = self._data()
@@ -516,8 +534,8 @@ class Collection(Generic[_DocumentType]):
         _reject_common(session=session, hint=hint, collation=kwargs.pop("collation", None))
         kwargs.pop("maxTimeMS", None)
         if kwargs:
-            raise OperationFailure(
-                f"BSON field 'distinct.{next(iter(kwargs))}' is an unknown field.", 40415
+            raise command_failure(
+                40415, f"BSON field 'distinct.{next(iter(kwargs))}' is an unknown field."
             )
         spec = encode_document(filter or {})
         predicate = compile_filter(spec)
@@ -553,8 +571,9 @@ class Collection(Generic[_DocumentType]):
             if option in _INDEX_OPTIONS_NO_EFFECT:
                 kwargs.pop(option)
         if kwargs:
-            raise OperationFailure(
-                f"The field '{next(iter(kwargs))}' is not valid for an index specification.", 197
+            raise command_failure(
+                INVALID_INDEX_SPECIFICATION_OPTION,
+                f"The field '{next(iter(kwargs))}' is not valid for an index specification.",
             )
         spec = IndexSpec(name=name, keys=key_list, unique=unique)
         with self._lock():
@@ -562,25 +581,31 @@ class Collection(Generic[_DocumentType]):
             data = self._ensure_data()
             existing = data.indexes.get(name)
             if existing is not None:
-                if existing.keys != key_list:
-                    raise OperationFailure(
-                        f"An existing index has the same name as the requested index. "
-                        f"Requested index: {spec.info()}, existing index: {existing.info()}",
-                        86,
-                    )
-                if existing.unique != unique:
-                    raise OperationFailure(
-                        f"An existing index has the same name as the requested index. "
-                        f"Requested index: {spec.info()}, existing index: {existing.info()}",
-                        85,
-                    )
-                return name
+                if existing.keys == key_list and existing.unique == unique:
+                    return name
+                raise command_failure(
+                    INDEX_KEY_SPECS_CONFLICT,
+                    "An existing index has the same name as the requested index. When index "
+                    "names are not specified, they are auto generated and can cause conflicts. "
+                    f"Please refer to our documentation. Requested index: {spec.describe()}, "
+                    f"existing index: {existing.describe()}",
+                )
             for other in data.indexes.values():
                 if other.keys == key_list:
-                    raise OperationFailure(
-                        f"Index already exists with a different name: {other.name}", 85
+                    raise command_failure(
+                        INDEX_OPTIONS_CONFLICT,
+                        f"Index already exists with a different name: {other.name}",
                     )
-            data.add_index(spec)
+            try:
+                data.add_index(spec)
+            except WriteFailure as failure:
+                build_id = uuid.uuid4()
+                raise command_failure(
+                    failure.code,
+                    f"Index build failed: {build_id}: Collection {data.namespace} "
+                    f"( {data.uuid} ) :: caused by :: {failure.errmsg}",
+                    **failure.extra,
+                ) from None
         return name
 
     def create_indexes(
@@ -611,18 +636,18 @@ class Collection(Generic[_DocumentType]):
         with self._lock():
             self.__database.client._check_open()
             data = self._data()
+            if name == ID_INDEX_NAME:
+                raise command_failure(INVALID_OPTIONS, "cannot drop _id index")
+            # mongod 9.0 treats dropping a missing index or collection as a no-op.
             if data is None:
-                raise OperationFailure(f"ns not found {self.__full_name}", 26)
+                return
             if name == "*":
                 for index_name in list(data.indexes):
                     if index_name != ID_INDEX_NAME:
                         data.remove_index(index_name)
                 return
-            if name == ID_INDEX_NAME:
-                raise OperationFailure("cannot drop _id index", 72)
-            if name not in data.indexes:
-                raise OperationFailure(f"index not found with name [{name}]", 27)
-            data.remove_index(name)
+            if name in data.indexes:
+                data.remove_index(name)
 
     def drop_indexes(
         self, session: Any | None = None, comment: Any | None = None, **kwargs: Any
@@ -677,20 +702,22 @@ class Collection(Generic[_DocumentType]):
         validate_collection_name(new_name)
         drop_target = bool(kwargs.pop("dropTarget", False))
         if kwargs:
-            raise OperationFailure(
-                f"BSON field 'renameCollection.{next(iter(kwargs))}' is an unknown field.", 40415
+            raise command_failure(
+                40415, f"BSON field 'renameCollection.{next(iter(kwargs))}' is an unknown field."
             )
         db_name = self.__database.name
         store = self.__database.client._store()
         with self._lock():
             self.__database.client._check_open()
             if store.get(db_name, self.__name) is None:
-                raise OperationFailure("source namespace does not exist", 26)
+                raise command_failure(
+                    NAMESPACE_NOT_FOUND, f"Source collection {self.__full_name} does not exist"
+                )
             if new_name == self.__name:
-                raise OperationFailure("Can't rename a collection to itself", 20)
+                raise command_failure(ILLEGAL_OPERATION, "Can't rename a collection to itself")
             if store.get(db_name, new_name) is not None:
                 if not drop_target:
-                    raise OperationFailure("target namespace exists", 48)
+                    raise command_failure(NAMESPACE_EXISTS, "target namespace exists")
                 store.drop_collection(db_name, new_name)
             store.rename_collection(db_name, self.__name, new_name)
         return {"ok": 1.0}
@@ -709,9 +736,6 @@ class Collection(Generic[_DocumentType]):
 
     def find_one_and_delete(self, *args: Any, **kwargs: Any) -> NoReturn:
         raise UnsupportedFeature("find_one_and_delete()", "J06")
-
-    def bulk_write(self, *args: Any, **kwargs: Any) -> NoReturn:
-        raise UnsupportedFeature("bulk_write()", "J02")
 
     def aggregate(self, *args: Any, **kwargs: Any) -> NoReturn:
         raise UnsupportedFeature("aggregate()", "J17")

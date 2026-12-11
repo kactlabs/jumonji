@@ -115,6 +115,36 @@ def values_equal(a: Any, b: Any) -> bool:
     return compare(a, b) == 0
 
 
+def _number_kind(value: Any) -> str:
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, int):
+        return "int" if -(2**31) <= value <= 2**31 - 1 else "long"
+    return "double"
+
+
+def identical(a: Any, b: Any) -> bool:
+    """Binary equality: same BSON types, field order and values (mongod's no-op test)."""
+    rank_a, rank_b = type_rank(a), type_rank(b)
+    if rank_a != rank_b:
+        return False
+    if rank_a == RANK_NUMBER:
+        if _number_kind(a) != _number_kind(b):
+            return False
+        if isinstance(a, float):
+            return math.copysign(1.0, a) == math.copysign(1.0, b) and (
+                a == b or (math.isnan(a) and math.isnan(b))
+            )
+        return bool(a == b)
+    if rank_a == RANK_OBJECT:
+        if list(a) != list(b):
+            return False
+        return all(identical(a[k], b[k]) for k in a)
+    if rank_a == RANK_ARRAY:
+        return len(a) == len(b) and all(identical(x, y) for x, y in zip(a, b))
+    return compare(a, b) == 0
+
+
 def hashable(value: Any) -> Hashable:
     """A hashable key that is equal for values MongoDB treats as equal."""
     rank = type_rank(value)

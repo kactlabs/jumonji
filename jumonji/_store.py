@@ -1,4 +1,4 @@
-"""In-memory storage used by the J01 client.
+"""In-memory storage used by the client.
 
 The typed, pluggable ``StorageEngine`` contract and the SQLite and LMDB engines are spec
 items J09 and J10. This module keeps the same responsibilities in one place so the
@@ -8,15 +8,18 @@ public API layer never touches storage internals directly.
 from __future__ import annotations
 
 import itertools
+import re
 import threading
+import uuid
 from collections.abc import Hashable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
+from jumonji._codes import DUPLICATE_KEY, INVALID_ID_FIELD, WriteFailure
 from jumonji._compare import hashable
+from jumonji._format import mongo_repr
 from jumonji._query import resolve
 from jumonji._values import Document
-from jumonji.errors import DuplicateKeyError
 
 ID_INDEX_NAME = "_id_"
 
@@ -33,6 +36,15 @@ class IndexSpec:
             out["unique"] = True
         return out
 
+    def describe(self) -> str:
+        """The index spec as mongod prints it, e.g. ``{ v: 2, key: { a: 1 }, name: "a_1" }``."""
+        spec: dict[str, Any] = {"v": 2}
+        if self.unique and self.name != ID_INDEX_NAME:
+            spec["unique"] = True
+        spec["key"] = dict(self.keys)
+        spec["name"] = self.name
+        return mongo_repr(spec)
+
     def keys_for(self, doc: Document) -> set[Hashable]:
         per_field: list[list[Hashable]] = []
         for path, _direction in self.keys:
@@ -47,17 +59,18 @@ class IndexSpec:
         return set(itertools.product(*per_field))
 
 
-def _format_key_value(value: Any) -> str:
-    if isinstance(value, str):
-        return f'"{value}"'
-    if value is None:
-        return "null"
-    return repr(value)
+def check_id(value: Any) -> None:
+    """mongod rejects arrays and regexes as ``_id`` values (code 53)."""
+    if isinstance(value, list):
+        raise WriteFailure(INVALID_ID_FIELD, "The '_id' value cannot be of type array")
+    if isinstance(value, re.Pattern):
+        raise WriteFailure(INVALID_ID_FIELD, "The '_id' value cannot be of type regex")
 
 
 @dataclass
 class CollectionData:
     namespace: str
+    uuid: uuid.UUID = field(default_factory=uuid.uuid4)
     docs: dict[Hashable, Document] = field(default_factory=dict)
     indexes: dict[str, IndexSpec] = field(default_factory=dict)
     unique_maps: dict[str, dict[Hashable, Hashable]] = field(default_factory=dict)
@@ -68,25 +81,19 @@ class CollectionData:
 
     # ---- unique-index bookkeeping
 
-    def _duplicate(self, spec: IndexSpec, doc: Document) -> DuplicateKeyError:
+    def duplicate(self, spec: IndexSpec, doc: Document) -> WriteFailure:
         key_pattern = dict(spec.keys)
         key_value: dict[str, Any] = {}
         for path, _ in spec.keys:
             found = resolve(doc, path.split("."))
             key_value[path] = found[0] if found else None
-        rendered = ", ".join(f"{k}: {_format_key_value(v)}" for k, v in key_value.items())
         message = (
             f"E11000 duplicate key error collection: {self.namespace} index: {spec.name} "
-            f"dup key: {{ {rendered} }}"
+            f"dup key: {mongo_repr(key_value)}"
         )
-        details = {
-            "index": 0,
-            "code": 11000,
-            "errmsg": message,
-            "keyPattern": key_pattern,
-            "keyValue": key_value,
-        }
-        return DuplicateKeyError(message, 11000, details)
+        return WriteFailure(
+            DUPLICATE_KEY, message, {"keyPattern": key_pattern, "keyValue": key_value}
+        )
 
     def _check_unique(self, doc_key: Hashable, doc: Document) -> dict[str, set[Hashable]]:
         new_keys: dict[str, set[Hashable]] = {}
@@ -98,7 +105,7 @@ class CollectionData:
             for key in keys:
                 owner = owners.get(key)
                 if owner is not None and owner != doc_key:
-                    raise self._duplicate(spec, doc)
+                    raise self.duplicate(spec, doc)
             new_keys[name] = keys
         return new_keys
 
@@ -111,12 +118,13 @@ class CollectionData:
                 if owners.get(key) == doc_key:
                     del owners[key]
 
-    # ---- document operations
+    # ---- document operations (all raise WriteFailure)
 
     def insert(self, doc: Document) -> None:
+        check_id(doc["_id"])
         doc_key = hashable(doc["_id"])
         if doc_key in self.docs:
-            raise self._duplicate(self.indexes[ID_INDEX_NAME], doc)
+            raise self.duplicate(self.indexes[ID_INDEX_NAME], doc)
         new_keys = self._check_unique(doc_key, doc)
         self.docs[doc_key] = doc
         for name, keys in new_keys.items():
@@ -141,12 +149,13 @@ class CollectionData:
     # ---- index operations
 
     def add_index(self, spec: IndexSpec) -> None:
+        """Build an index. Raises :class:`WriteFailure` if a unique build finds duplicates."""
         if spec.unique:
             owners: dict[Hashable, Hashable] = {}
             for doc_key, doc in self.docs.items():
                 for key in spec.keys_for(doc):
                     if key in owners and owners[key] != doc_key:
-                        raise self._duplicate(spec, doc)
+                        raise self.duplicate(spec, doc)
                     owners[key] = doc_key
             self.unique_maps[spec.name] = owners
         self.indexes[spec.name] = spec

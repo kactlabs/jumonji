@@ -32,8 +32,20 @@ SUPPORTED = [
         ["insert_one", "insert_many", "find", "find_one", "count_documents",
          "estimated_document_count", "update_one", "update_many", "replace_one",
          "delete_one", "delete_many", "distinct", "create_index", "drop_index",
-         "drop_indexes", "index_information", "list_indexes", "drop", "rename", "options"],
+         "drop_indexes", "index_information", "list_indexes", "drop", "rename", "options",
+         "bulk_write"],
     ),
+    (jumonji.InsertOne, pymongo.InsertOne, ["__init__"]),
+    (jumonji.UpdateOne, pymongo.UpdateOne, ["__init__"]),
+    (jumonji.UpdateMany, pymongo.UpdateMany, ["__init__"]),
+    (jumonji.ReplaceOne, pymongo.ReplaceOne, ["__init__"]),
+    (jumonji.DeleteOne, pymongo.DeleteOne, ["__init__"]),
+    (jumonji.DeleteMany, pymongo.DeleteMany, ["__init__"]),
+    (jumonji.BulkWriteResult, pymongo.results.BulkWriteResult, ["__init__"]),
+    (jumonji.UpdateResult, pymongo.results.UpdateResult, ["__init__"]),
+    (jumonji.DeleteResult, pymongo.results.DeleteResult, ["__init__"]),
+    (jumonji.InsertOneResult, pymongo.results.InsertOneResult, ["__init__"]),
+    (jumonji.InsertManyResult, pymongo.results.InsertManyResult, ["__init__"]),
     (
         jumonji.Cursor,
         PyCursor,
@@ -60,3 +72,34 @@ def test_signature_matches_pymongo(ours: type, theirs: type, name: str) -> None:
 
 def test_mongo_client_alias() -> None:
     assert jumonji.MongoClient is jumonji.JumonjiClient
+
+
+RESULT_PROPERTIES = {
+    "BulkWriteResult": ["acknowledged", "bulk_api_result", "inserted_count", "matched_count",
+                        "modified_count", "deleted_count", "upserted_count", "upserted_ids"],
+    "UpdateResult": ["acknowledged", "raw_result", "matched_count", "modified_count",
+                     "upserted_id", "did_upsert"],
+    "DeleteResult": ["acknowledged", "raw_result", "deleted_count"],
+    "InsertOneResult": ["acknowledged", "inserted_id"],
+    "InsertManyResult": ["acknowledged", "inserted_ids"],
+}
+
+
+@pytest.mark.parametrize("name", sorted(RESULT_PROPERTIES))
+def test_result_properties_match_pymongo(name: str) -> None:
+    ours, theirs = getattr(jumonji, name), getattr(pymongo.results, name)
+    for prop in RESULT_PROPERTIES[name]:
+        assert isinstance(getattr(theirs, prop), property), prop
+        assert isinstance(getattr(ours, prop), property), prop
+
+
+def test_error_hierarchy_matches_pymongo() -> None:
+    from jumonji import errors
+
+    for name in ["OperationFailure", "WriteError", "DuplicateKeyError", "BulkWriteError",
+                 "ConfigurationError", "InvalidOperation", "InvalidName", "CollectionInvalid"]:
+        ours = getattr(errors, name)
+        theirs = getattr(pymongo.errors, name)
+        our_bases = [b.__name__ for b in ours.__mro__ if b.__module__ == "jumonji.errors"]
+        their_bases = [b.__name__ for b in theirs.__mro__ if b.__module__ == "pymongo.errors"]
+        assert [n.replace("JumonjiError", "PyMongoError") for n in our_bases] == their_bases
