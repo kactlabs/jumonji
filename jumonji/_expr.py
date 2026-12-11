@@ -19,7 +19,10 @@ from typing import Any
 
 from jumonji._codes import command_failure
 from jumonji._compare import compare
+from jumonji import _numbers as numbers
 from jumonji._format import bson_type_name
+from jumonji._numbers import is_number, is_zero
+from jumonji.int64 import Int64
 from jumonji.errors import UnsupportedFeature
 
 
@@ -61,8 +64,8 @@ def to_bool(value: Any) -> bool:
     """Aggregation truthiness: false, null, missing and numeric zero are false."""
     if value is MISSING or value is None or value is False:
         return False
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return value != 0
+    if is_number(value):
+        return not is_zero(value)
     return True
 
 
@@ -71,10 +74,6 @@ def expr_compare(a: Any, b: Any) -> int:
     if a is MISSING or b is MISSING:
         return (a is not MISSING) - (b is not MISSING)
     return compare(a, b)
-
-
-def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 def get_path(value: Any, parts: list[str]) -> Any:
@@ -219,18 +218,22 @@ def _not(operator: str, argument: Any) -> Compiled:
 # --------------------------------------------------------------------------- arithmetic
 
 
-def _int_result(value: int) -> int | float:
-    # mongod promotes int64 overflow in $add/$multiply to double.
-    if -(2**63) <= value <= 2**63 - 1:
-        return value
-    return float(value)
+def _sum_values(values: list[Any]) -> Any:
+    """Add numbers with mongod's promotion; int64 overflow becomes a double."""
+    total: Any = 0
+    for value in values:
+        try:
+            total = numbers.add(total, value)
+        except numbers.NumericOverflow:
+            total = float(numbers.numeric_value(total)) + float(numbers.numeric_value(value))
+    return total
 
 
 def _add(operator: str, argument: Any) -> Compiled:
     items = _args(operator, argument)
 
     def add(doc: Mapping[str, Any], v: Variables) -> Any:
-        total: Any = 0
+        values: list[Any] = []
         date: datetime.datetime | None = None
         for item in items:
             value = item(doc, v)
@@ -240,17 +243,23 @@ def _add(operator: str, argument: Any) -> Compiled:
                 if date is not None:
                     raise _fail(16612, "only one date allowed in an $add expression")
                 date = value
-            elif _is_number(value):
-                total = total + value
+            elif is_number(value):
+                values.append(value)
             else:
                 raise _fail(
                     14, f"$add only supports numeric or date types, not {type_name(value)}"
                 )
+        total = _sum_values(values)
         if date is not None:
-            return date + datetime.timedelta(milliseconds=round(total))
-        return _int_result(total) if isinstance(total, int) else total
+            millis = numbers.numeric_value(total)
+            return date + datetime.timedelta(milliseconds=round(float(millis)))
+        return total
 
     return add
+
+
+def _article(name: str) -> str:
+    return "an" if name[0] in "aeiou" else "a"
 
 
 def _subtract(operator: str, argument: Any) -> Compiled:
@@ -260,17 +269,19 @@ def _subtract(operator: str, argument: Any) -> Compiled:
         a, b = left(doc, v), right(doc, v)
         if is_nullish(a) or is_nullish(b):
             return None
-        if _is_number(a) and _is_number(b):
-            result = a - b
-            return _int_result(result) if isinstance(result, int) else result
+        if is_number(a) and is_number(b):
+            try:
+                return numbers.subtract(a, b)
+            except numbers.NumericOverflow:
+                return float(numbers.numeric_value(a)) - float(numbers.numeric_value(b))
         if isinstance(a, datetime.datetime) and isinstance(b, datetime.datetime):
-            return int((a - b) / datetime.timedelta(milliseconds=1))
-        if isinstance(a, datetime.datetime) and _is_number(b):
-            return a - datetime.timedelta(milliseconds=round(b))
+            return Int64((a - b) // datetime.timedelta(milliseconds=1))
+        if isinstance(a, datetime.datetime) and is_number(b):
+            return a - datetime.timedelta(milliseconds=round(float(numbers.numeric_value(b))))
         raise _fail(
             16556,
-            f"cant $subtract a{'n' if type_name(b)[0] in 'aeiou' else ''} {type_name(b)} "
-            f"from a{'n' if type_name(a)[0] in 'aeiou' else ''} {type_name(a)}",
+            f"cant $subtract {_article(type_name(b))} {type_name(b)} from "
+            f"{_article(type_name(a))} {type_name(a)}",
         )
 
     return subtract
@@ -285,10 +296,13 @@ def _multiply(operator: str, argument: Any) -> Compiled:
             value = item(doc, v)
             if is_nullish(value):
                 return None
-            if not _is_number(value):
+            if not is_number(value):
                 raise _fail(16555, f"$multiply only supports numeric types, not {type_name(value)}")
-            product = product * value
-        return _int_result(product) if isinstance(product, int) else product
+            try:
+                product = numbers.multiply(product, value)
+            except numbers.NumericOverflow:
+                product = float(numbers.numeric_value(product)) * float(numbers.numeric_value(value))
+        return product
 
     return multiply
 
@@ -300,14 +314,14 @@ def _divide(operator: str, argument: Any) -> Compiled:
         a, b = left(doc, v), right(doc, v)
         if is_nullish(a) or is_nullish(b):
             return None
-        if not (_is_number(a) and _is_number(b)):
+        if not (is_number(a) and is_number(b)):
             raise _fail(
                 16609,
                 f"$divide only supports numeric types, not {type_name(a)} and {type_name(b)}",
             )
-        if b == 0:
+        if numbers.is_zero(b):
             raise _fail(2, "can't $divide by zero")
-        return a / b
+        return numbers.divide(a, b)
 
     return divide
 
@@ -319,26 +333,18 @@ def _mod(operator: str, argument: Any) -> Compiled:
         a, b = left(doc, v), right(doc, v)
         if is_nullish(a) or is_nullish(b):
             return None
-        if not (_is_number(a) and _is_number(b)):
+        if not (is_number(a) and is_number(b)):
             raise _fail(
                 16611, f"$mod only supports numeric types, not {type_name(a)} and {type_name(b)}"
             )
-        if b == 0:
+        if numbers.is_zero(b):
             raise _fail(16610, "can't $mod by zero")
-        if isinstance(a, int) and isinstance(b, int):
-            # The result takes the sign of the dividend, as in C.
-            remainder = abs(a) % abs(b)
-            return -remainder if a < 0 else remainder
-        if math.isinf(a) or math.isnan(a) or math.isnan(b):
-            return math.nan  # C fmod semantics; Python's math.fmod raises instead
-        return math.fmod(a, b)
+        return numbers.modulo(a, b)
 
     return mod
 
 
-def _unary_number(
-    name: str, fn: Callable[[Any], Any], code: int, finite_only: bool = True
-) -> Callable[[str, Any], Compiled]:
+def _unary_number(name: str, fn: Callable[[Any], Any], code: int) -> Callable[[str, Any], Compiled]:
     def build(operator: str, argument: Any) -> Compiled:
         (item,) = _args(operator, argument, 1)
 
@@ -346,10 +352,8 @@ def _unary_number(
             value = item(doc, v)
             if is_nullish(value):
                 return None
-            if not _is_number(value):
+            if not is_number(value):
                 raise _fail(code, f"{name} only supports numeric types, not {type_name(value)}")
-            if finite_only and isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
-                return value
             return fn(value)
 
         return apply
@@ -357,13 +361,12 @@ def _unary_number(
     return build
 
 
-def _float_preserving(fn: Callable[[float], float]) -> Callable[[Any], Any]:
-    def apply(value: Any) -> Any:
-        if isinstance(value, int):
-            return value
-        return float(fn(value))
-
-    return apply
+def _abs(value: Any) -> Any:
+    try:
+        return numbers.absolute(value)
+    except numbers.NumericOverflow:
+        # abs(INT64_MIN) does not fit in int64; mongod returns a double.
+        return float(-int(value)) if isinstance(value, int) else value
 
 
 # --------------------------------------------------------------------------- conditional
@@ -444,7 +447,7 @@ def _array_elem_at(operator: str, argument: Any) -> Compiled:
                 28689,
                 f"$arrayElemAt's first argument must be an array, but is {type_name(array)}",
             )
-        if not _is_number(index) or (isinstance(index, float) and not index.is_integer()):
+        if not is_number(index) or (isinstance(index, float) and not index.is_integer()):
             raise _fail(
                 28690, f"$arrayElemAt's second argument must be a numeric value, but is {type_name(index)}"
             )
@@ -487,9 +490,7 @@ def _sum(operator: str, argument: Any) -> Compiled:
     items = _args(operator, argument)
 
     def total(doc: Mapping[str, Any], v: Variables) -> Any:
-        numbers = [x for x in _flatten_operands(items, doc, v) if _is_number(x)]
-        result: Any = sum(numbers) if numbers else 0
-        return _int_result(result) if isinstance(result, int) else result
+        return _sum_values([x for x in _flatten_operands(items, doc, v) if is_number(x)])
 
     return total
 
@@ -498,10 +499,12 @@ def _avg(operator: str, argument: Any) -> Compiled:
     items = _args(operator, argument)
 
     def average(doc: Mapping[str, Any], v: Variables) -> Any:
-        numbers = [x for x in _flatten_operands(items, doc, v) if _is_number(x)]
-        if not numbers:
+        values = [x for x in _flatten_operands(items, doc, v) if is_number(x)]
+        if not values:
             return None
-        return sum(numbers) / len(numbers)
+        if any(numbers.kind(x) == "decimal" for x in values):
+            return numbers.divide(_sum_values(values), numbers.make(len(values), "decimal"))
+        return float(numbers.numeric_value(_sum_values(values))) / len(values)
 
     return average
 
@@ -583,10 +586,10 @@ _OPERATORS: dict[str, Callable[[str, Any], Compiled]] = {
     "$multiply": _multiply,
     "$divide": _divide,
     "$mod": _mod,
-    "$abs": _unary_number("$abs", abs, 28765, finite_only=False),
-    "$ceil": _unary_number("$ceil", _float_preserving(math.ceil), 28765),
-    "$floor": _unary_number("$floor", _float_preserving(math.floor), 28765),
-    "$trunc": _unary_number("$trunc", _float_preserving(math.trunc), 28765),
+    "$abs": _unary_number("$abs", _abs, 28765),
+    "$ceil": _unary_number("$ceil", lambda x: numbers.rounded(x, "ceil"), 28765),
+    "$floor": _unary_number("$floor", lambda x: numbers.rounded(x, "floor"), 28765),
+    "$trunc": _unary_number("$trunc", lambda x: numbers.rounded(x, "trunc"), 28765),
     "$cond": _cond,
     "$ifNull": _if_null,
     "$in": _in,

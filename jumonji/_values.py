@@ -12,8 +12,13 @@ import re
 from collections.abc import Mapping, MutableMapping
 from typing import Any
 
+from jumonji.decimal128 import Decimal128
 from jumonji.errors import InvalidDocument
+from jumonji.int64 import Int64
+from jumonji.max_key import MaxKey
+from jumonji.min_key import MinKey
 from jumonji.objectid import ObjectId
+from jumonji.timestamp import Timestamp
 
 _INT64_MIN = -(2**63)
 _INT64_MAX = 2**63 - 1
@@ -30,14 +35,18 @@ def encode_datetime(value: datetime.datetime) -> datetime.datetime:
     return value.replace(microsecond=value.microsecond // 1000 * 1000)
 
 
+_IMMUTABLE_TYPES = (bool, str, float, ObjectId, re.Pattern, Decimal128, MinKey, MaxKey, Timestamp)
+
+
 def encode_value(value: Any) -> Any:
     """Return a private, validated copy of ``value`` in stored form."""
-    if value is None or isinstance(value, (bool, str, float, ObjectId, re.Pattern)):
+    if value is None or isinstance(value, _IMMUTABLE_TYPES):
         return value
     if isinstance(value, int):
         if not _INT64_MIN <= value <= _INT64_MAX:
             raise OverflowError("MongoDB can only handle up to 8-byte ints")
-        return value
+        # Int64 keeps its type so small 64-bit values stay BSON int64.
+        return value if isinstance(value, Int64) else int(value)
     if isinstance(value, datetime.datetime):
         return encode_datetime(value)
     if isinstance(value, bytes):

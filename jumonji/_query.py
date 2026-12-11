@@ -7,7 +7,8 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 from jumonji._codes import command_failure
-from jumonji._compare import EMPTY_ARRAY_SORT_KEY, compare
+from jumonji._compare import UNDEFINED, compare
+from jumonji._format import mongo_repr
 from jumonji.errors import UnsupportedFeature
 
 SortSpec = list[tuple[str, int]]
@@ -152,32 +153,125 @@ def _exclusion_projector(tree: dict[str, Any]) -> Projector:
 
 
 # --------------------------------------------------------------------------- sorting
+#
+# Sort keys are generated the way mongod generates index keys for a path (J04):
+#
+# * A path that descends into an array of documents collects a key from every element.
+#   An element that is not a document (a scalar or a nested array), or a document that
+#   lacks the field, contributes null.
+# * An array at the end of the path contributes each of its elements. Nested arrays are
+#   compared whole. An empty array contributes "undefined", which sorts below null.
+# * A numeric component indexes the array. The element there is used whole, and an empty
+#   array there is "undefined". If documents in that array also have a field with that
+#   numeric name, mongod raises error 16746 (ambiguous field name).
+# * Ascending sorts use the smallest key of each document, descending sorts the largest.
+# * Two sort fields that both reach arrays ("parallel arrays") raise error 2.
+#
+# mongod does not define the order of ties. Jumonji keeps ties in insertion order.
+
+_EXECUTOR = "Executor error during find command: {ns} :: caused by :: {message}"
 
 
-def _sort_value(doc: Mapping[str, Any], parts: list[str], direction: int) -> Any:
-    resolved = resolve(doc, parts)
-    if not resolved:
-        return None
-    values: list[Any] = []
-    for value in resolved:
+class _SortKeys:
+    __slots__ = ("keys", "array")
+
+    def __init__(self) -> None:
+        self.keys: list[Any] = []
+        self.array = False
+
+
+def _sort_error(code: int, ns: str, message: str) -> Exception:
+    return command_failure(code, _EXECUTOR.format(ns=ns, message=message))
+
+
+def _collect(value: Any, parts: Sequence[str], out: _SortKeys, ns: str) -> None:
+    if not parts:
         if isinstance(value, list):
-            values.extend(value)
+            out.array = True
+            if not value:
+                out.keys.append(UNDEFINED)
+            else:
+                out.keys.extend(value)
         else:
-            values.append(value)
-    if not values:
-        return EMPTY_ARRAY_SORT_KEY
-    key = functools.cmp_to_key(compare)
-    return min(values, key=key) if direction == 1 else max(values, key=key)
+            out.keys.append(value)
+        return
+    head, rest = parts[0], parts[1:]
+    if isinstance(value, Mapping):
+        if head in value:
+            _collect(value[head], rest, out, ns)
+        else:
+            out.keys.append(None)
+        return
+    if isinstance(value, list):
+        if head.isdigit():
+            if any(isinstance(element, Mapping) and head in element for element in value):
+                rendered = mongo_repr({str(i): v for i, v in enumerate(value)})
+                raise _sort_error(
+                    16746,
+                    ns,
+                    "Ambiguous field name found in array (do not use numeric field names in "
+                    f"embedded elements in an array), field: '{head}' for array: {rendered}",
+                )
+            position = int(head)
+            if position >= len(value):
+                out.keys.append(None)
+                return
+            element = value[position]
+            if not rest:
+                out.keys.append(UNDEFINED if element == [] else element)
+                return
+            _collect(element, rest, out, ns)
+            return
+        out.array = True
+        if not value:
+            out.keys.append(None)
+            return
+        for element in value:
+            if isinstance(element, Mapping):
+                _collect(element, parts, out, ns)
+            else:
+                out.keys.append(None)
+        return
+    out.keys.append(None)
 
 
-def sort_documents(docs: list[dict[str, Any]], spec: SortSpec) -> list[dict[str, Any]]:
+_CMP_KEY = functools.cmp_to_key(compare)
+
+
+def _document_sort_key(
+    doc: Mapping[str, Any], compiled: list[tuple[list[str], int]], ns: str
+) -> list[Any]:
+    keys: list[Any] = []
+    arrays = 0
+    for parts, direction in compiled:
+        collected = _SortKeys()
+        _collect(doc, parts, collected, ns)
+        if collected.array:
+            arrays += 1
+            if arrays > 1:
+                raise _sort_error(2, ns, "cannot sort with keys that are parallel arrays")
+        values = collected.keys
+        keys.append(min(values, key=_CMP_KEY) if direction == 1 else max(values, key=_CMP_KEY))
+    return keys
+
+
+def sort_documents(
+    docs: list[dict[str, Any]], spec: SortSpec, ns: str = ""
+) -> list[dict[str, Any]]:
+    """Sort documents in MongoDB order. ``ns`` names the collection in error messages."""
+    if len(spec) == 1 and spec[0][0] == "$natural":
+        return list(docs) if spec[0][1] == 1 else list(reversed(docs))
+    if any(field == "$natural" for field, _ in spec):
+        raise command_failure(2, "$natural must be the only field in a sort specification")
     compiled = [(field.split("."), direction) for field, direction in spec]
+    keyed = [(_document_sort_key(doc, compiled, ns), doc) for doc in docs]
+    directions = [direction for _, direction in compiled]
 
-    def cmp(a: Mapping[str, Any], b: Mapping[str, Any]) -> int:
-        for parts, direction in compiled:
-            result = compare(_sort_value(a, parts, direction), _sort_value(b, parts, direction))
+    def cmp(a: tuple[list[Any], Any], b: tuple[list[Any], Any]) -> int:
+        for key_a, key_b, direction in zip(a[0], b[0], directions):
+            result = compare(key_a, key_b)
             if result:
                 return result * direction
         return 0
 
-    return sorted(docs, key=functools.cmp_to_key(cmp))
+    return [doc for _, doc in sorted(keyed, key=functools.cmp_to_key(cmp))]

@@ -50,6 +50,8 @@ def _validate_direction(direction: Any) -> int:
         return int(direction)
     if isinstance(direction, str):
         raise UnsupportedFeature(f"index/sort direction {direction!r}", "J11")
+    if isinstance(direction, Mapping) and "$meta" in direction:
+        raise UnsupportedFeature("sorting by {$meta: ...}", "J24")
     raise ValueError("bad sort specification")
 
 
@@ -303,7 +305,7 @@ class Cursor(Generic[_DocumentType]):
         self.__started = True
         docs = self.__matching_documents()
         if self.__sort:
-            docs = sort_documents(docs, self.__sort)
+            docs = sort_documents(docs, self.__sort, self.__collection.full_name)
         if self.__skip:
             docs = docs[self.__skip :]
         if self.__limit:

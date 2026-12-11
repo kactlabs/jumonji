@@ -16,7 +16,6 @@ bracketing"): ``{$gt: 5}`` never matches a string.
 
 from __future__ import annotations
 
-import math
 import random
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -25,7 +24,9 @@ from typing import Any, NoReturn
 from jumonji._codes import BAD_VALUE, command_failure
 from jumonji._compare import compare, type_rank, values_equal
 from jumonji._expr import MISSING, Variables, compile_expression, to_bool
-from jumonji._format import bson_type_name
+from jumonji._format import bson_regex_flags, bson_type_name
+from jumonji._numbers import as_exact_int64, is_number, truncate_to_int
+from jumonji._numbers import is_nan as _is_nan
 from jumonji._schema import compile_json_schema
 from jumonji.errors import UnsupportedFeature
 
@@ -360,10 +361,6 @@ def _eq_test(value: Any, regex_matches: bool = True) -> ValueTest:
     return lambda items: any(values_equal(c, value) for c in _expand(items))
 
 
-def _is_nan(value: Any) -> bool:
-    return isinstance(value, float) and math.isnan(value)
-
-
 _RANGE_TESTS: dict[str, Callable[[int], bool]] = {
     "$gt": lambda r: r > 0,
     "$gte": lambda r: r >= 0,
@@ -466,12 +463,6 @@ def _size_test(size: Any) -> ValueTest:
 # --------------------------------------------------------------------------- regex
 
 
-def bson_regex_flags(pattern: re.Pattern[str]) -> str:
-    """The BSON flag string PyMongo stores for a Python pattern (str patterns get ``u``)."""
-    letters = {"i": re.IGNORECASE, "m": re.MULTILINE, "s": re.DOTALL, "u": re.UNICODE, "x": re.VERBOSE}
-    return "".join(sorted(char for char, flag in letters.items() if pattern.flags & flag))
-
-
 def _build_regex(pattern: Any, options: Any) -> tuple[re.Pattern[str], str]:
     """Compile ``$regex``/``$options``. Also returns the BSON flags the query carries."""
     flags = 0
@@ -529,37 +520,31 @@ def _mod_test(argument: Any) -> ValueTest:
     if len(argument) > 2:
         _fail("malformed mod, too many elements")
     divisor, remainder = argument
-    if not _is_number(divisor):
+    if not is_number(divisor):
         _fail("malformed mod, divisor not a number")
-    if not _is_number(remainder):
+    if not is_number(remainder):
         _fail("malformed mod, remainder not a number")
-    if _non_finite(divisor) or _non_finite(remainder):
+    divisor_int, remainder_int = truncate_to_int(divisor), truncate_to_int(remainder)
+    if divisor_int is None or remainder_int is None:
         _fail("malformed mod, divisor value is invalid :: caused by :: Unable to coerce NaN/Inf to integral type")
-    divisor, remainder = int(divisor), int(remainder)
-    if divisor == 0:
+    if divisor_int == 0:
         _fail("divisor cannot be 0")
 
     def match(items: list[Any]) -> bool:
         for candidate in _expand(items):
-            if not _is_number(candidate) or _non_finite(candidate):
+            if not is_number(candidate):
                 continue
-            value = int(candidate)
-            result = abs(value) % abs(divisor)
+            value = truncate_to_int(candidate)
+            if value is None:
+                continue
+            result = abs(value) % abs(divisor_int)
             if value < 0:
                 result = -result
-            if result == remainder:
+            if result == remainder_int:
                 return True
         return False
 
     return match
-
-
-def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
-
-
-def _non_finite(value: Any) -> bool:
-    return isinstance(value, float) and (math.isnan(value) or math.isinf(value))
 
 
 # --------------------------------------------------------------------------- bitwise
@@ -568,10 +553,11 @@ def _non_finite(value: Any) -> bool:
 def _bitmask(operator: str, argument: Any) -> int:
     if isinstance(argument, bool):
         _fail(f"{operator} takes an Array, a number, or a BinData but received: {argument!r}")
-    if isinstance(argument, (int, float)):
-        if isinstance(argument, float) and not argument.is_integer():
+    if is_number(argument):
+        exact = as_exact_int64(argument)
+        if exact is None:
             _fail(f"{operator} cannot represent value as a 64-bit integer: {argument}", 9)
-        mask = int(argument)
+        mask = exact
         if mask < 0:
             _fail(f"{operator} cannot take a negative number: {mask}", 9)
         if mask >= 2**63:
@@ -582,30 +568,24 @@ def _bitmask(operator: str, argument: Any) -> int:
     if isinstance(argument, list):
         mask = 0
         for position in argument:
-            if isinstance(position, bool) or not isinstance(position, (int, float)):
+            if not is_number(position) or as_exact_int64(position) is None:
                 _fail(f"bit positions must be an integer but got: {position!r}")
-            if isinstance(position, float) and not position.is_integer():
-                _fail(f"bit positions must be an integer but got: {position!r}")
-            if position < 0:
+            bit = as_exact_int64(position)
+            assert bit is not None
+            if bit < 0:
                 _fail(f"bit positions must be >= 0 but got: {position!r}")
-            mask |= 1 << int(position)
+            mask |= 1 << bit
         return mask
     _fail(f"{operator} takes an Array, a number, or a BinData but received: {argument!r}")
 
 
 def _value_bits(value: Any) -> int | None:
     """The bits a field value exposes to bitwise operators, or None if it has none."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value if -(2**63) <= value < 2**63 else None
-    if isinstance(value, float):
-        if not value.is_integer() or not -(2.0**63) <= value < 2.0**63:
-            return None
-        return int(value)
     if isinstance(value, bytes):
         return int.from_bytes(value, "little")
-    return None
+    if not is_number(value):
+        return None
+    return as_exact_int64(value)
 
 
 _BIT_TESTS: dict[str, Callable[[int, int], bool]] = {

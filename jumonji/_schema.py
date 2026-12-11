@@ -8,6 +8,7 @@ strings, ``minLength`` ignores numbers, and so on.
 
 from __future__ import annotations
 
+import decimal
 import re
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -15,6 +16,7 @@ from typing import Any
 from jumonji._codes import FAILED_TO_PARSE, command_failure
 from jumonji._compare import values_equal
 from jumonji._format import bson_type_name
+from jumonji._numbers import is_finite, is_nan, is_number, numeric_value
 
 Validator = Callable[[Any], bool]
 
@@ -40,7 +42,11 @@ def _bad(message: str) -> Exception:
 
 
 def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return is_number(value)
+
+
+def _num(value: Any) -> Any:
+    return numeric_value(value)
 
 
 def _matches_bson_type(value: Any, alias: str) -> bool:
@@ -298,28 +304,31 @@ def _add_number_checks(schema: Mapping[str, Any], checks: list[Validator]) -> No
         low = _number("minimum", schema["minimum"])
         exclusive = bool(schema.get("exclusiveMinimum", False))
         checks.append(
-            lambda v: not _is_number(v) or (v > low if exclusive else v >= low)
+            lambda v: not _is_number(v) or (not is_nan(v) and (_num(v) > _num(low) if exclusive else _num(v) >= _num(low)))
         )
     if "maximum" in schema:
         high = _number("maximum", schema["maximum"])
         exclusive_max = bool(schema.get("exclusiveMaximum", False))
         checks.append(
-            lambda v: not _is_number(v) or (v < high if exclusive_max else v <= high)
+            lambda v: not _is_number(v) or (not is_nan(v) and (_num(v) < _num(high) if exclusive_max else _num(v) <= _num(high)))
         )
     if "multipleOf" in schema:
         factor = _number("multipleOf", schema["multipleOf"])
-        if factor <= 0:
+        if _num(factor) <= 0:
             raise _bad("$jsonSchema keyword 'multipleOf' must have a positive value")
         checks.append(lambda v: not _is_number(v) or _is_multiple(v, factor))
 
 
 def _is_multiple(value: Any, factor: Any) -> bool:
-    if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
+    if not is_finite(value):
         return False
-    if isinstance(value, int) and isinstance(factor, int):
-        return value % factor == 0
-    quotient = value / factor
-    return float(quotient).is_integer()
+    x, y = _num(value), _num(factor)
+    if isinstance(x, int) and isinstance(y, int):
+        return x % y == 0
+    if isinstance(x, decimal.Decimal) or isinstance(y, decimal.Decimal):
+        quotient = decimal.Decimal(x) / decimal.Decimal(y)
+        return quotient == quotient.to_integral_value()
+    return float(x / y).is_integer()
 
 
 def _add_string_checks(schema: Mapping[str, Any], checks: list[Validator]) -> None:

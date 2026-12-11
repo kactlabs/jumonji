@@ -26,6 +26,7 @@ from jumonji._codes import (
     TYPE_MISMATCH,
     WriteFailure,
 )
+from jumonji import _numbers as numbers
 from jumonji._compare import identical
 from jumonji._format import bson_type_name, element_repr, typed_number_repr
 from jumonji._values import Document, copy_value
@@ -45,8 +46,6 @@ _UNSUPPORTED_UPDATE_OPERATORS = (
     "$pullAll",
     "$bit",
 )
-_INT64_MIN = -(2**63)
-_INT64_MAX = 2**63 - 1
 _POSITIONAL = re.compile(r"\$(\[[^\]]*\])?")
 
 IMMUTABLE_ID_MESSAGE = (
@@ -87,7 +86,7 @@ def validate_replacement(replacement: Any) -> None:
 
 
 def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return numbers.is_number(value)
 
 
 class CompiledUpdate:
@@ -257,13 +256,14 @@ def _inc_path(doc: Document, parts: list[str], amount: Any) -> None:
             f"{element_repr('_id', doc.get('_id'))} has the field '{last}' of non-numeric "
             f"type {bson_type_name(current)}",
         )
-    result = current + amount
-    if isinstance(result, int) and not _INT64_MIN <= result <= _INT64_MAX:
+    try:
+        result = numbers.add(current, amount)
+    except numbers.NumericOverflow:
         raise WriteFailure(
             BAD_VALUE,
             f"Failed to apply $inc operations to current value ({typed_number_repr(current)}) "
             f"for document {element_repr('_id', doc.get('_id'))}",
-        )
+        ) from None
     _set_path(doc, parts, result)
 
 
