@@ -8,6 +8,8 @@ result counts are identical however a write is issued. Errors are raised as
 
 from __future__ import annotations
 
+import threading
+import time
 from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -27,6 +29,7 @@ from jumonji._update import IMMUTABLE_ID_MESSAGE, CompiledUpdate, compile_update
 from jumonji._values import Document, copy_value, encode_document
 from jumonji.errors import OperationFailure
 from jumonji.objectid import ObjectId
+from jumonji.timestamp import Timestamp
 
 DataGetter = Callable[[], CollectionData | None]
 DataEnsurer = Callable[[], CollectionData]
@@ -58,9 +61,28 @@ def _compile_write_filter(spec: Document, variables: Variables | None) -> Predic
 # --------------------------------------------------------------------------- single operations
 
 
+_timestamp_lock = threading.Lock()
+_last_timestamp = (0, 0)
+
+
+def _next_timestamp() -> Timestamp:
+    """A strictly increasing (seconds, increment) pair, like mongod's cluster time."""
+    global _last_timestamp
+    with _timestamp_lock:
+        now = int(time.time())
+        seconds, increment = _last_timestamp
+        _last_timestamp = (now, 1) if now > seconds else (seconds, increment + 1)
+        return Timestamp(*_last_timestamp)
+
+
 def execute_insert(ensure: DataEnsurer, doc: Document) -> None:
     # mongod validates _id before it implicitly creates the collection.
     check_id(doc["_id"])
+    # mongod replaces an empty Timestamp(0, 0) in a top-level field with the current
+    # timestamp when the document is inserted.
+    for key, value in doc.items():
+        if isinstance(value, Timestamp) and value.time == 0 and value.inc == 0:
+            doc[key] = _next_timestamp()
     ensure().insert(doc)
 
 

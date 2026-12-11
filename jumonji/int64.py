@@ -22,5 +22,4 @@ class Int64(int):
     def __setstate__(self, state: Any) -> None:
         pass
 
-    def __repr__(self) -> str:
-        return f"Int64({int(self)})"
+    # Like bson.int64.Int64, repr() and str() are those of a plain int.

@@ -154,105 +154,158 @@ def _exclusion_projector(tree: dict[str, Any]) -> Projector:
 
 # --------------------------------------------------------------------------- sorting
 #
-# Sort keys are generated the way mongod generates index keys for a path (J04):
+# Sort keys follow mongod's index key generator (BtreeKeyGenerator), which mongod also
+# uses to build sort keys (J04). All sort fields are walked together, one level at a time:
 #
-# * A path that descends into an array of documents collects a key from every element.
-#   An element that is not a document (a scalar or a nested array), or a document that
-#   lacks the field, contributes null.
-# * An array at the end of the path contributes each of its elements. Nested arrays are
-#   compared whole. An empty array contributes "undefined", which sorts below null.
-# * A numeric component indexes the array. The element there is used whole, and an empty
-#   array there is "undefined". If documents in that array also have a field with that
-#   numeric name, mongod raises error 16746 (ambiguous field name).
-# * Ascending sorts use the smallest key of each document, descending sorts the largest.
-# * Two sort fields that both reach arrays ("parallel arrays") raise error 2.
+# * A field path is followed through documents until it ends or reaches an array. A
+#   missing field, or a scalar where the path continues, gives null.
+# * Only one array is expanded per level. If two fields reach different arrays, mongod
+#   raises error 2 ("parallel arrays"). Fields that reach the same array are expanded
+#   together, element by element, so compound keys are built per element.
+# * A numeric path component that follows an array (``a.0``) reads that element once,
+#   before the array is expanded. If an element of the array also has a field with that
+#   numeric name, mongod raises error 16746 (ambiguous field name). If the element read
+#   by position is itself an array, it becomes the key whole.
+# * An array at the end of a path contributes each element. An empty array contributes
+#   "undefined", which sorts below null.
 #
-# mongod does not define the order of ties. Jumonji keeps ties in insertion order.
+# Every document yields a set of compound keys. Its sort key is the smallest one under the
+# sort pattern's directions. mongod does not define the order of ties; Jumonji keeps
+# insertion order.
 
 _EXECUTOR = "Executor error during find command: {ns} :: caused by :: {message}"
-
-
-class _SortKeys:
-    __slots__ = ("keys", "array")
-
-    def __init__(self) -> None:
-        self.keys: list[Any] = []
-        self.array = False
 
 
 def _sort_error(code: int, ns: str, message: str) -> Exception:
     return command_failure(code, _EXECUTOR.format(ns=ns, message=message))
 
 
-def _collect(value: Any, parts: Sequence[str], out: _SortKeys, ns: str) -> None:
-    if not parts:
-        if isinstance(value, list):
-            out.array = True
-            if not value:
-                out.keys.append(UNDEFINED)
-            else:
-                out.keys.extend(value)
+def _as_object(array: list[Any]) -> dict[str, Any]:
+    return {str(i): v for i, v in enumerate(array)}
+
+
+def _extract(obj: Mapping[str, Any], path: str) -> tuple[bool, Any, str]:
+    """dps::extractElementAtPathOrArrayAlongPath: stop at arrays, return the rest of the path."""
+    head, sep, rest = path.partition(".")
+    if head not in obj:
+        return False, None, ""
+    sub = obj[head]
+    if isinstance(sub, list) or not sep:
+        return True, sub, rest
+    if isinstance(sub, Mapping):
+        return _extract(sub, rest)
+    return False, None, ""
+
+
+class _Positional:
+    __slots__ = ("indexed", "array", "remaining", "found", "value")
+
+    def __init__(self, indexed: Any, array: list[Any], remaining: str, found: bool, value: Any) -> None:
+        self.indexed = indexed
+        self.array = array
+        self.remaining = remaining
+        self.found = found
+        self.value = value
+
+
+_DONE = ""
+
+
+def _generate_keys(
+    obj: Mapping[str, Any],
+    names: list[str | None],
+    fixed: list[Any],
+    positional: list[_Positional | None],
+    out: list[tuple[Any, ...]],
+    ns: str,
+) -> None:
+    names = list(names)
+    fixed = list(fixed)
+    array: list[Any] | None = None
+    array_fields: list[int] = []
+    may_expand = True
+    for i, name in enumerate(names):
+        if name == _DONE:
+            continue
+        assert name is not None
+        first = name.split(".", 1)[0]
+        info = positional[i]
+        has_field = first in obj
+        if info is not None and has_field:
+            raise _sort_error(
+                16746,
+                ns,
+                "Ambiguous field name found in array (do not use numeric field names in "
+                f"embedded elements in an array), field: '{first}' for array: "
+                f"{mongo_repr(_as_object(info.array))}",
+            )
+        nested_array = False
+        if has_field:
+            found, value, remaining = _extract(obj, name)
+        elif info is not None:
+            found, value, remaining = info.found, info.value, info.remaining
+            nested_array = isinstance(info.indexed, list)
         else:
-            out.keys.append(value)
-        return
-    head, rest = parts[0], parts[1:]
-    if isinstance(value, Mapping):
-        if head in value:
-            _collect(value[head], rest, out, ns)
-        else:
-            out.keys.append(None)
-        return
-    if isinstance(value, list):
-        if head.isdigit():
-            if any(isinstance(element, Mapping) and head in element for element in value):
-                rendered = mongo_repr({str(i): v for i, v in enumerate(value)})
-                raise _sort_error(
-                    16746,
-                    ns,
-                    "Ambiguous field name found in array (do not use numeric field names in "
-                    f"embedded elements in an array), field: '{head}' for array: {rendered}",
-                )
-            position = int(head)
-            if position >= len(value):
-                out.keys.append(None)
-                return
-            element = value[position]
-            if not rest:
-                out.keys.append(UNDEFINED if element == [] else element)
-                return
-            _collect(element, rest, out, ns)
-            return
-        out.array = True
-        if not value:
-            out.keys.append(None)
-            return
-        for element in value:
-            if isinstance(element, Mapping):
-                _collect(element, parts, out, ns)
-            else:
-                out.keys.append(None)
-        return
-    out.keys.append(None)
-
-
-_CMP_KEY = functools.cmp_to_key(compare)
-
-
-def _document_sort_key(
-    doc: Mapping[str, Any], compiled: list[tuple[list[str], int]], ns: str
-) -> list[Any]:
-    keys: list[Any] = []
-    arrays = 0
-    for parts, direction in compiled:
-        collected = _SortKeys()
-        _collect(doc, parts, collected, ns)
-        if collected.array:
-            arrays += 1
-            if arrays > 1:
+            found, value, remaining = False, None, ""
+        if not found:
+            fixed[i] = None
+            names[i] = _DONE
+        elif isinstance(value, list):
+            array_fields.append(i)
+            names[i] = remaining
+            if array is None:
+                array = value
+            elif value is not array:
                 raise _sort_error(2, ns, "cannot sort with keys that are parallel arrays")
-        values = collected.keys
-        keys.append(min(values, key=_CMP_KEY) if direction == 1 else max(values, key=_CMP_KEY))
-    return keys
+            if nested_array:
+                may_expand = False
+        else:
+            fixed[i] = value
+            names[i] = _DONE
+
+    if array is None:
+        out.append(tuple(fixed))
+        return
+    no_positional: list[_Positional | None] = [None] * len(names)
+    if not array:
+        for i in array_fields:
+            if names[i] == _DONE:
+                fixed[i] = UNDEFINED
+        _generate_keys({}, names, fixed, no_positional, out, ns)
+        return
+    array_obj = _as_object(array)
+    sub_positional: list[_Positional | None] = [None] * len(names)
+    for i, name in enumerate(names):
+        if name == _DONE:
+            continue
+        assert name is not None
+        part = name.split(".", 1)[0]
+        if part in array_obj:
+            found, value, remaining = _extract(array_obj, name)
+            sub_positional[i] = _Positional(array_obj[part], array, remaining, found, value)
+    for element in array:
+        element_fixed = list(fixed)
+        for i in array_fields:
+            if names[i] == _DONE:
+                element_fixed[i] = element if may_expand else array
+        child = element if isinstance(element, Mapping) else {}
+        _generate_keys(child, names, element_fixed, sub_positional, out, ns)
+
+
+def _document_sort_key(doc: Mapping[str, Any], spec: SortSpec, ns: str) -> tuple[Any, ...]:
+    keys: list[tuple[Any, ...]] = []
+    count = len(spec)
+    _generate_keys(doc, [field for field, _ in spec], [None] * count, [None] * count, keys, ns)
+    directions = [direction for _, direction in spec]
+
+    def cmp(a: tuple[Any, ...], b: tuple[Any, ...]) -> int:
+        for x, y, direction in zip(a, b, directions):
+            result = compare(x, y)
+            if result:
+                return result * direction
+        return 0
+
+    return min(keys, key=functools.cmp_to_key(cmp))
 
 
 def sort_documents(
@@ -263,11 +316,10 @@ def sort_documents(
         return list(docs) if spec[0][1] == 1 else list(reversed(docs))
     if any(field == "$natural" for field, _ in spec):
         raise command_failure(2, "$natural must be the only field in a sort specification")
-    compiled = [(field.split("."), direction) for field, direction in spec]
-    keyed = [(_document_sort_key(doc, compiled, ns), doc) for doc in docs]
-    directions = [direction for _, direction in compiled]
+    keyed = [(_document_sort_key(doc, spec, ns), doc) for doc in docs]
+    directions = [direction for _, direction in spec]
 
-    def cmp(a: tuple[list[Any], Any], b: tuple[list[Any], Any]) -> int:
+    def cmp(a: tuple[tuple[Any, ...], Any], b: tuple[tuple[Any, ...], Any]) -> int:
         for key_a, key_b, direction in zip(a[0], b[0], directions):
             result = compare(key_a, key_b)
             if result:

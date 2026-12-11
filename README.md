@@ -13,7 +13,8 @@ implemented.
 | J01 PyMongo-shaped `JumonjiClient`, `Database`, `Collection`, `Cursor` | Done (in-memory store) |
 | J02 Result objects and errors carry MongoDB error codes | Done (verified against mongod 9.0.2) |
 | J03 All query operators (excluding geospatial, `$where`, `$text`) | Done (4,000-query corpus: 0 mismatches vs mongod 9.0.2) |
-| J04–J32 | Not started |
+| J04 BSON comparison and sort order | Done (2,500 sorts byte for byte vs mongod 9.0.2) |
+| J05–J32 | Not started |
 
 ## Quick start
 
@@ -161,6 +162,34 @@ code 9, as on mongod.
 Not supported: `$text` (spec item J24), plus `$where` and the geospatial operators,
 which are out of scope for v1. They raise `UnsupportedFeature`. Projection operators
 (`$slice`, `$elemMatch`, `$`) and collation are not part of J03.
+
+## J04 comparison and sort order
+
+New BSON value types, importable from `jumonji` with the same API as the `bson`
+package: `Int64`, `Decimal128` (same BID bytes as `bson.Decimal128`), `MinKey`, `MaxKey`
+and `Timestamp`.
+
+- **Order:** MinKey < empty array < null = missing < numbers < strings < objects < arrays
+  < binary < ObjectId < bool < date < timestamp < regex < MaxKey.
+- **Numbers:** compare by exact value across int, Int64, double and Decimal128, so
+  `Decimal128("0.1")` is less than the double `0.1`. NaN equals NaN and sorts lowest.
+- **`$inc` and `$expr` arithmetic:** int32 overflow becomes Int64. A double makes the
+  result a double, and a Decimal128 makes it a Decimal128.
+- **Sort keys:** built like mongod's index keys. Ascending sorts use the smallest
+  element of an array, descending the largest. Fields that share an array build compound
+  keys per element.
+- **Errors:** sorting on two different arrays raises code 2 ("parallel arrays"), and an
+  ambiguous numeric path raises 16746. `{"$natural": ±1}` is supported.
+- **Ties:** mongod's tie order is unspecified. Jumonji keeps insertion order, so add
+  `_id` to a sort if you need a fixed order.
+- **Empty timestamps:** a top-level `Timestamp(0, 0)` is replaced with the current time
+  on insert, as mongod does.
+
+`tests/test_sort_corpus.py` is the J04 acceptance test. It runs 2,500 seeded sorts, with
+filters, limits and skips, over every type. Each result must equal mongod's byte for byte
+(a SHA-256 over the BSON of every returned document). mongod's answers are recorded in
+`tests/fixtures/sort_corpus_mongod.json`. Re-record them with
+`python tests/sort_corpus.py --record mongodb://localhost:27017`.
 
 ## Behaviour notes
 
