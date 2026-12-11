@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, MutableMapping
 from typing import TYPE_CHECKING, Any, Generic, NoReturn, TypeVar
 
-from jumonji._query import compile_filter
+from jumonji._match import compile_filter
 from jumonji._store import ID_INDEX_NAME
 from jumonji._values import encode_document
 from jumonji.collection import Collection, validate_collection_name
@@ -28,7 +28,7 @@ _CREATE_OPTIONS_LATER = {
     "max": "J10",
     "timeseries": "out of scope for v1",
     "expireAfterSeconds": "J11",
-    "collation": "J03",
+    "collation": "not in the 1FS32 spec",
     "viewOn": "J17",
     "pipeline": "J17",
     "changeStreamPreAndPostImages": "J22",

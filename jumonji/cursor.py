@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import functools
 from collections import deque
-from collections.abc import Iterable, Iterator, Mapping, MutableMapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
+from jumonji._codes import FAILED_TO_PARSE, command_failure
 from jumonji._compare import compare
-from jumonji._query import compile_filter, compile_projection, resolve, sort_documents
-from jumonji._values import Document, copy_value, encode_document
+from jumonji._expr import compile_expression
+from jumonji._match import compile_filter
+from jumonji._query import compile_projection, resolve, sort_documents
+from jumonji._values import Document, copy_value, encode_document, encode_value
 from jumonji.errors import InvalidOperation, UnsupportedFeature
 
 if TYPE_CHECKING:
@@ -21,6 +24,23 @@ _DocumentType = TypeVar("_DocumentType", bound=MutableMapping[str, Any])
 
 ASCENDING = 1
 DESCENDING = -1
+
+# Collation is not part of any 1FS32 spec item yet.
+COLLATION_SPEC_ID = "not in the 1FS32 spec"
+
+
+def evaluate_let(let: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Evaluate ``let`` variable expressions (constants, available to ``$expr`` as ``$$name``)."""
+    if not let:
+        return {}
+    variables: dict[str, Any] = {}
+    for name, expression in let.items():
+        if not name or not (name[0].islower() or not name[0].isascii()):
+            raise command_failure(
+                FAILED_TO_PARSE, f"'{name}' starts with an invalid character for a user variable name"
+            )
+        variables[name] = compile_expression(encode_value(expression))({}, variables)
+    return variables
 
 CursorType_NON_TAILABLE = 0
 
@@ -110,11 +130,10 @@ class Cursor(Generic[_DocumentType]):
         if cursor_type != CursorType_NON_TAILABLE:
             raise UnsupportedFeature("tailable cursors", "J22")
         for name, value, spec_id in (
-            ("collation", collation, "J03"),
+            ("collation", collation, COLLATION_SPEC_ID),
             ("hint", hint, "J12"),
             ("max", max, "J12"),
             ("min", min, "J12"),
-            ("let", let, "J03"),
             ("session", session, "J20"),
         ):
             if value is not None:
@@ -132,8 +151,13 @@ class Cursor(Generic[_DocumentType]):
         if not isinstance(allow_partial_results, bool):
             raise TypeError("allow_partial_results must be an instance of bool")
 
-        self.__spec: Document = encode_document(filter)
-        self.__predicate = compile_filter(self.__spec)
+        if let is not None and not isinstance(let, Mapping):
+            raise TypeError("let must be an instance of dict, bson.son.SON, or any other type that inherits from collections.Mapping")
+        # Like PyMongo, the filter is encoded and parsed when the query runs, so invalid
+        # queries raise on first iteration rather than when find() is called.
+        self.__filter = filter
+        self.__let = let
+        self.__predicate: Callable[[Mapping[str, Any]], bool] | None = None
         self.__projection = projection
         self.__projector = compile_projection(projection)
         self.__skip = 0
@@ -240,7 +264,7 @@ class Cursor(Generic[_DocumentType]):
         raise UnsupportedFeature("Cursor.explain()", "J12")
 
     def collation(self, collation: Any) -> Self:
-        raise UnsupportedFeature("Cursor.collation()", "J03")
+        raise UnsupportedFeature("Cursor.collation()", COLLATION_SPEC_ID)
 
     def where(self, code: Any) -> Self:
         raise UnsupportedFeature("Cursor.where() / $where", "out of scope for v1")
@@ -259,13 +283,20 @@ class Cursor(Generic[_DocumentType]):
 
     # ---- execution
 
+    def __compiled_predicate(self) -> Callable[[Mapping[str, Any]], bool]:
+        if self.__predicate is None:
+            variables = evaluate_let(self.__let)
+            self.__predicate = compile_filter(encode_document(self.__filter), variables)
+        return self.__predicate
+
     def __matching_documents(self) -> list[Document]:
+        predicate = self.__compiled_predicate()
         collection = self.__collection
         with collection._lock():
             data = collection._data()
             if data is None:
                 return []
-            docs = [copy_value(doc) for _, doc in data.iter_docs() if self.__predicate(doc)]
+            docs = [copy_value(doc) for _, doc in data.iter_docs() if predicate(doc)]
         return docs
 
     def __execute(self) -> None:
@@ -321,8 +352,9 @@ class Cursor(Generic[_DocumentType]):
     def clone(self) -> Cursor[_DocumentType]:
         cursor: Cursor[_DocumentType] = Cursor(
             self.__collection,
-            filter=self.__spec,
+            filter=self.__filter,
             projection=self.__projection,
+            let=self.__let,
             skip=self.__skip,
             limit=self.__limit,
             sort=self.__sort,

@@ -12,7 +12,8 @@ implemented.
 | ---- | ------ |
 | J01 PyMongo-shaped `JumonjiClient`, `Database`, `Collection`, `Cursor` | Done (in-memory store) |
 | J02 Result objects and errors carry MongoDB error codes | Done (verified against mongod 9.0.2) |
-| J03–J32 | Not started |
+| J03 All query operators (excluding geospatial, `$where`, `$text`) | Done (4,000-query corpus: 0 mismatches vs mongod 9.0.2) |
+| J04–J32 | Not started |
 
 ## Quick start
 
@@ -60,8 +61,7 @@ checks them against the installed `pymongo`.
 - **Cursor**: iteration, `next`, `to_list`, `sort`, `skip`, `limit`, `batch_size`,
   `max_time_ms`, `comment`, `allow_disk_use`, `clone`, `rewind`, `close`, `distinct`,
   `cursor[i]` and `cursor[a:b]`.
-- **Query operators**: `$eq $ne $gt $gte $lt $lte $in $nin $exists $not $regex/$options
-  $size $all $and $or $nor $comment`, dotted paths, array matching and BSON type ordering.
+- **Query operators**: see J03 below.
 - **Update operators**: `$set $unset $inc $setOnInsert`, plus upserts.
 - **Projections**: inclusion and exclusion, including dotted paths.
 - **Indexes**: single-field and compound index metadata, with unique indexes enforced
@@ -111,6 +111,57 @@ Errors found while a document is being modified carry mongod's `Plan executor er
 during update :: caused by ::` prefix. Errors in the update document itself are raised
 even when no document matches, as on mongod.
 
+## J03 query operators
+
+| Group | Operators |
+| ----- | --------- |
+| Comparison | `$eq $ne $gt $gte $lt $lte $in $nin` |
+| Logical | `$and $or $nor $not` |
+| Element | `$exists $type` (aliases, numeric codes, `"number"`, and lists of types) |
+| Evaluation | `$expr $jsonSchema $mod $regex $options` (`i m s x u`) |
+| Array | `$all $elemMatch $size` (`$all` also accepts a list of `$elemMatch`) |
+| Bitwise | `$bitsAllSet $bitsAllClear $bitsAnySet $bitsAnyClear` (number, bit-position list or BinData mask) |
+| Other | `$comment $sampleRate` |
+
+The matcher follows mongod's query semantics:
+
+- A dotted path descends into arrays of documents. A field that is missing along the
+  way matches `null` and fails `$exists: true`.
+- When a path ends at an array, operators see the array itself and each of its
+  elements. A numeric component such as `arr.1` indexes the array. If the element there
+  is itself an array, it is compared as a whole and its elements are not matched.
+- Comparisons only match values of the same BSON type: `{$gt: 5}` never matches a
+  string. NaN only equals NaN.
+- `{$elemMatch: {...}}` uses the value form when its first key is an operator
+  (`{$gte: 1}`), and the document form otherwise. The document form also matches nested
+  arrays, which BSON treats as documents keyed `"0"`, `"1"`, and so on.
+- `{field: re.compile(...)}` and `$in` regexes match strings, and also stored regexes
+  with the same pattern and flags. PyMongo stores Python patterns with the `u` flag, so a
+  `{$regex: "x"}` string (no `u`) does not equal a stored `re.compile("x")`.
+- Query errors are raised when the cursor is first iterated, as in PyMongo, with
+  mongod's codes (`BadValue` 2, `FailedToParse` 9, and others).
+
+`$expr` evaluates aggregation expressions. In this mode field paths map over arrays,
+missing is different from null, and comparisons use the full BSON order. The supported
+expressions are field paths, `$$ROOT`, `$$CURRENT`, `$$REMOVE` and `let` variables
+(`find(..., let=...)`, plus update, delete and bulk writes), and these operators:
+`$literal $eq $ne $gt $gte $lt $lte $cmp $and $or $not $add $subtract $multiply $divide
+$mod $abs $ceil $floor $trunc $cond $ifNull $in $size $isArray $arrayElemAt $max $min
+$sum $avg $concat $toLower $toUpper $strLenCP $type`. Other aggregation expression
+operators raise `UnsupportedFeature` with `spec_id="J18"`.
+
+`$jsonSchema` supports the same draft-4 subset as mongod: `bsonType`, `type`,
+`required`, `properties`, `patternProperties`, `additionalProperties`, `minProperties`,
+`maxProperties`, `dependencies`, `items`, `additionalItems`, `minItems`, `maxItems`,
+`uniqueItems`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`,
+`multipleOf`, `minLength`, `maxLength`, `pattern`, `enum`, `allOf`, `anyOf`, `oneOf`,
+`not`, `title` and `description`. Other keywords such as `format` or `$ref` fail with
+code 9, as on mongod.
+
+Not supported: `$text` (spec item J24), plus `$where` and the geospatial operators,
+which are out of scope for v1. They raise `UnsupportedFeature`. Projection operators
+(`$slice`, `$elemMatch`, `$`) and collation are not part of J03.
+
 ## Behaviour notes
 
 - Each `JumonjiClient()` owns a private in-memory database. A file path raises
@@ -147,4 +198,18 @@ documents left behind), point it at one. It uses and then drops a scratch databa
 
 ```bash
 JUMONJI_TEST_MONGODB_URI=mongodb://localhost:27017 /opt/miniconda3/envs/test12/bin/python -m pytest tests/test_write_errors.py
+```
+
+`tests/test_query_corpus.py` is the J03 acceptance test. `tests/query_corpus.py`
+generates 150 documents and 4,000 queries from a fixed seed. The documents mix every
+supported BSON type, with nested documents and arrays. The queries use every J03
+operator, including invalid queries that check error codes. mongod's answers are
+recorded in `tests/fixtures/query_corpus_mongod.json`. The test passes when at least
+99.5% of results (matching `_id`s, or the error code) equal mongod's. Every mismatch
+must also be listed with a reason in `tests/query_known_gaps.py`, and that list is
+currently empty. With `JUMONJI_TEST_MONGODB_URI` set, the test also compares against a
+live server. After changing the generator, re-record the answers:
+
+```bash
+/opt/miniconda3/envs/test12/bin/python tests/query_corpus.py --record mongodb://localhost:27017
 ```

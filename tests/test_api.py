@@ -299,17 +299,32 @@ class TestFind:
         assert ids(coll.find({"tags": {"$size": 0}})) == [5]
         assert ids(coll.find({"tags": {"$all": ["fruit", "red"]}})) == [1]
 
-    def test_query_errors(self, coll: Any) -> None:
+    def test_query_errors_raise_on_iteration(self, coll: Any) -> None:
+        cursor = coll.find({"a": {"$bogus": 1}})  # like PyMongo, find() itself is lazy
         with pytest.raises(OperationFailure) as excinfo:
-            coll.find({"a": {"$bogus": 1}})
+            list(cursor)
         assert excinfo.value.code == 2
+        assert excinfo.value.details["codeName"] == "BadValue"
         with pytest.raises(OperationFailure):
-            coll.find({"$or": []})
+            list(coll.find({"$or": []}))
         with pytest.raises(OperationFailure):
-            coll.find({"a": {"$in": 1}})
+            coll.find_one({"a": {"$in": 1}})
         with pytest.raises(UnsupportedFeature) as unsupported:
-            coll.find({"a": {"$elemMatch": {"b": 1}}})
-        assert unsupported.value.spec_id == "J03"
+            coll.find_one({"$text": {"$search": "x"}})
+        assert unsupported.value.spec_id == "J24"
+        with pytest.raises(UnsupportedFeature) as where:
+            coll.find_one({"$where": "true"})
+        assert where.value.spec_id == "out of scope for v1"
+
+    def test_let_variables_in_expr(self, coll: Any) -> None:
+        found = coll.find({"$expr": {"$gt": ["$qty", "$$limit"]}}, let={"limit": 6})
+        assert ids(found) == [2, 3]
+        # $expr compares with the full BSON order: null and missing sort below numbers.
+        result = coll.update_many(
+            {"$expr": {"$lt": ["$qty", "$$cap"]}}, {"$set": {"low": True}}, let={"cap": 6}
+        )
+        assert result.modified_count == 3
+        assert coll.delete_many({"$expr": {"$eq": ["$name", "$$n"]}}, let={"n": "date"}).deleted_count == 1
 
     def test_find_one_by_id_shorthand(self, coll: Any) -> None:
         assert coll.find_one(2)["name"] == "banana"
@@ -318,6 +333,61 @@ class TestFind:
     def test_filter_type_check(self, coll: Any) -> None:
         with pytest.raises(TypeError):
             coll.find("apple")
+
+
+class TestJ03Operators:
+    """Readable examples of the J03 semantics; tests/test_query_corpus.py covers parity."""
+
+    @pytest.fixture()
+    def c(self, client: JumonjiClient[Any]) -> Any:
+        c = client.db.ops
+        c.insert_many(
+            [
+                {"_id": 1, "v": 5, "arr": [1, [2, 3]], "docs": [{"a": 1, "b": 2}, {"a": 3}]},
+                {"_id": 2, "v": "5", "arr": [], "docs": [{"a": 1}, {"b": 2}]},
+                {"_id": 3, "v": 2**40, "bits": 0b1010, "bin": b"\x05"},
+                {"_id": 4, "v": None, "s": "Hello", "r": re.compile("^x")},
+            ]
+        )
+        return c
+
+    def test_type_aliases_codes_and_number(self, c: Any) -> None:
+        assert ids(c.find({"v": {"$type": "number"}})) == [1, 3]
+        assert ids(c.find({"v": {"$type": 18}})) == [3]  # long
+        assert ids(c.find({"v": {"$type": ["string", "null"]}})) == [2, 4]
+        assert ids(c.find({"arr": {"$type": "array"}})) == [1, 2]
+
+    def test_elem_match_value_and_document_forms(self, c: Any) -> None:
+        assert ids(c.find({"docs": {"$elemMatch": {"a": 1, "b": 2}}})) == [1]
+        assert ids(c.find({"arr": {"$elemMatch": {"$gte": 1}}})) == [1]
+
+    def test_positional_path_does_not_expand_nested_arrays(self, c: Any) -> None:
+        assert ids(c.find({"arr.1": 2})) == []
+        assert ids(c.find({"arr.1": [2, 3]})) == [1]
+
+    def test_missing_in_array_of_documents_matches_null(self, c: Any) -> None:
+        # 1 and 2 have an element without "b"; 3 and 4 have no "docs" at all.
+        assert ids(c.find({"docs.b": None})) == [1, 2, 3, 4]
+        c.insert_one({"_id": 5, "docs": [{"b": 5}]})
+        assert 5 not in ids(c.find({"docs.b": None}))
+
+    def test_bitwise_and_mod(self, c: Any) -> None:
+        assert ids(c.find({"bits": {"$bitsAllSet": [1, 3]}})) == [3]
+        assert ids(c.find({"bin": {"$bitsAnySet": 4}})) == [3]
+        assert ids(c.find({"v": {"$mod": [2, 1]}})) == [1]
+
+    def test_expr_and_json_schema(self, c: Any) -> None:
+        assert ids(c.find({"$expr": {"$eq": [{"$size": {"$ifNull": ["$docs", []]}}, 2]}})) == [1, 2]
+        schema = {"required": ["s"], "properties": {"s": {"bsonType": "string", "pattern": "^H"}}}
+        assert ids(c.find({"$jsonSchema": schema})) == [4]
+        with pytest.raises(OperationFailure) as excinfo:
+            c.find_one({"$jsonSchema": {"format": "date"}})
+        assert excinfo.value.code == 9
+
+    def test_regex_operator_vs_stored_regex(self, c: Any) -> None:
+        assert ids(c.find({"s": {"$regex": "^h", "$options": "i"}})) == [4]
+        assert ids(c.find({"r": re.compile("^x")})) == [4]  # same BSON regex (flags "u")
+        assert ids(c.find({"r": {"$regex": "^x"}})) == []  # flags "" differ from "u"
 
 
 class TestProjection:

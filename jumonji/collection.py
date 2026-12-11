@@ -18,7 +18,8 @@ from jumonji._codes import (
     WriteFailure,
     command_failure,
 )
-from jumonji._query import compile_filter, resolve
+from jumonji._match import compile_filter
+from jumonji._query import resolve
 from jumonji._store import ID_INDEX_NAME, CollectionData, IndexSpec
 from jumonji._update import validate_replacement, validate_update_spec
 from jumonji._values import Document, copy_value, decode_value, encode_document
@@ -30,7 +31,14 @@ from jumonji._writes import (
     prepare_insert,
     run_bulk,
 )
-from jumonji.cursor import CommandCursor, Cursor, index_list, sort_unique
+from jumonji.cursor import (
+    COLLATION_SPEC_ID,
+    CommandCursor,
+    Cursor,
+    evaluate_let,
+    index_list,
+    sort_unique,
+)
 from jumonji.errors import (
     BulkWriteError,
     InvalidName,
@@ -86,9 +94,8 @@ def _reject_common(
     sort: Any = None,
 ) -> None:
     _reject("session", session, "J20")
-    _reject("collation", collation, "J03")
+    _reject("collation", collation, COLLATION_SPEC_ID)
     _reject("hint", hint, "J12")
-    _reject("let", let, "J03")
     _reject("array_filters", array_filters, "J05")
     _reject("sort", sort, "J06")
 
@@ -101,7 +108,7 @@ _INDEX_OPTIONS_LATER = {
     "sparse": "J11",
     "partialFilterExpression": "J11",
     "expireAfterSeconds": "J11",
-    "collation": "J03",
+    "collation": COLLATION_SPEC_ID,
     "wildcardProjection": "J11",
     "weights": "J24",
     "default_language": "J24",
@@ -295,12 +302,14 @@ class Collection(Generic[_DocumentType]):
         upsert: bool,
         multi: bool,
         replacement: bool,
+        let: Mapping[str, Any] | None = None,
     ) -> UpdateResult:
         _check_mapping("filter", filter)
         if not isinstance(upsert, bool):
             raise TypeError("upsert must be True or False")
         spec = encode_document(filter)
         encoded = encode_document(update)
+        variables = evaluate_let(let)
         outcome = self._write(
             lambda: execute_update(
                 self._data,
@@ -310,6 +319,7 @@ class Collection(Generic[_DocumentType]):
                 multi=multi,
                 upsert=upsert,
                 replacement=replacement,
+                variables=variables,
             )
         )
         raw: dict[str, Any] = {"n": 1 if outcome.upserted else outcome.matched}
@@ -335,7 +345,7 @@ class Collection(Generic[_DocumentType]):
         _reject_common(session, collation, hint, let, array_filters, sort)
         validate_update_spec(update)
         assert isinstance(update, Mapping)
-        return self._update(filter, update, upsert, multi=False, replacement=False)
+        return self._update(filter, update, upsert, multi=False, replacement=False, let=let)
 
     def update_many(
         self,
@@ -353,7 +363,7 @@ class Collection(Generic[_DocumentType]):
         _reject_common(session, collation, hint, let, array_filters)
         validate_update_spec(update)
         assert isinstance(update, Mapping)
-        return self._update(filter, update, upsert, multi=True, replacement=False)
+        return self._update(filter, update, upsert, multi=True, replacement=False, let=let)
 
     def replace_one(
         self,
@@ -370,14 +380,19 @@ class Collection(Generic[_DocumentType]):
     ) -> UpdateResult:
         _reject_common(session, collation, hint, let, sort=sort)
         validate_replacement(replacement)
-        return self._update(filter, replacement, upsert, multi=False, replacement=True)
+        return self._update(filter, replacement, upsert, multi=False, replacement=True, let=let)
 
     # ---- deletes
 
-    def _delete(self, filter: Any, multi: bool) -> DeleteResult:
+    def _delete(
+        self, filter: Any, multi: bool, let: Mapping[str, Any] | None = None
+    ) -> DeleteResult:
         _check_mapping("filter", filter)
         spec = encode_document(filter)
-        deleted = self._write(lambda: execute_delete(self._data, spec, multi=multi))
+        variables = evaluate_let(let)
+        deleted = self._write(
+            lambda: execute_delete(self._data, spec, multi=multi, variables=variables)
+        )
         return DeleteResult({"n": deleted, "ok": 1.0}, True)
 
     def delete_one(
@@ -390,7 +405,7 @@ class Collection(Generic[_DocumentType]):
         comment: Any | None = None,
     ) -> DeleteResult:
         _reject_common(session, collation, hint, let)
-        return self._delete(filter, multi=False)
+        return self._delete(filter, multi=False, let=let)
 
     def delete_many(
         self,
@@ -402,14 +417,19 @@ class Collection(Generic[_DocumentType]):
         comment: Any | None = None,
     ) -> DeleteResult:
         _reject_common(session, collation, hint, let)
-        return self._delete(filter, multi=True)
+        return self._delete(filter, multi=True, let=let)
 
     # ---- bulk writes
 
-    def _run_bulk(self, ops: list[BulkOp], ordered: bool) -> dict[str, Any]:
+    def _run_bulk(
+        self, ops: list[BulkOp], ordered: bool, let: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        variables = evaluate_let(let)
         with self._lock():
             self.__database.client._check_open()
-            result = run_bulk(self._data, self._ensure_data, ops, ordered, self._decode_value)
+            result = run_bulk(
+                self._data, self._ensure_data, ops, ordered, self._decode_value, variables
+            )
         if result["writeErrors"]:
             raise BulkWriteError(result)
         return result
@@ -470,13 +490,13 @@ class Collection(Generic[_DocumentType]):
         comment: Any | None = None,
         let: Mapping[str, Any] | None = None,
     ) -> BulkWriteResult:
-        _reject_common(session=session, let=let)
+        _reject_common(session=session)
         if not isinstance(requests, list):
             raise TypeError("requests must be a list")
         ops = [self._bulk_op(index, request) for index, request in enumerate(requests)]
         if not ops:
             raise InvalidOperation("No operations to execute")
-        return BulkWriteResult(self._run_bulk(ops, ordered), True)
+        return BulkWriteResult(self._run_bulk(ops, ordered, let), True)
 
     # ---- reads
 

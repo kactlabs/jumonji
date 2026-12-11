@@ -19,8 +19,9 @@ from jumonji._codes import (
     from_operation_failure,
 )
 from jumonji._compare import identical
+from jumonji._expr import Variables
 from jumonji._format import mongo_repr
-from jumonji._query import Predicate, compile_filter
+from jumonji._match import Predicate, compile_filter
 from jumonji._store import CollectionData, check_id
 from jumonji._update import IMMUTABLE_ID_MESSAGE, CompiledUpdate, compile_update, upsert_seed
 from jumonji._values import Document, copy_value, encode_document
@@ -47,9 +48,9 @@ def prepare_insert(document: Any) -> Document:
     return {"_id": _id, **stored}
 
 
-def _compile_write_filter(spec: Document) -> Predicate:
+def _compile_write_filter(spec: Document, variables: Variables | None) -> Predicate:
     try:
-        return compile_filter(spec)
+        return compile_filter(spec, variables)
     except OperationFailure as exc:
         raise from_operation_failure(exc) from None
 
@@ -80,13 +81,14 @@ def execute_update(
     multi: bool,
     upsert: bool,
     replacement: bool,
+    variables: Variables | None = None,
 ) -> UpdateOutcome:
     if upsert:
         # mongod creates the collection for an upsert before parsing the update, so the
         # collection exists even when the upsert then fails.
         ensure()
     compiled = None if replacement else compile_update(update)
-    predicate = _compile_write_filter(spec)
+    predicate = _compile_write_filter(spec, variables)
     outcome = UpdateOutcome()
     try:
         data = get()
@@ -143,8 +145,10 @@ def _upsert_doc(spec: Document, update: Document, compiled: CompiledUpdate | Non
     return {"_id": _id, **new}
 
 
-def execute_delete(get: DataGetter, spec: Document, *, multi: bool) -> int:
-    predicate = _compile_write_filter(spec)
+def execute_delete(
+    get: DataGetter, spec: Document, *, multi: bool, variables: Variables | None = None
+) -> int:
+    predicate = _compile_write_filter(spec, variables)
     data = get()
     if data is None:
         return 0
@@ -182,6 +186,7 @@ def run_bulk(
     ops: list[BulkOp],
     ordered: bool,
     decode: Callable[[Any], Any],
+    variables: Variables | None = None,
 ) -> dict[str, Any]:
     """Execute a bulk write. Returns mongod's bulk API result document.
 
@@ -216,6 +221,7 @@ def run_bulk(
                     multi=op.multi,
                     upsert=op.upsert,
                     replacement=op.replacement,
+                    variables=variables,
                 )
                 result["nMatched"] += outcome.matched
                 result["nModified"] += outcome.modified
@@ -223,7 +229,9 @@ def run_bulk(
                     result["nUpserted"] += 1
                     result["upserted"].append({"index": op.index, "_id": decode(outcome.upserted_id)})
             else:
-                result["nRemoved"] += execute_delete(get, op.spec, multi=op.multi)
+                result["nRemoved"] += execute_delete(
+                    get, op.spec, multi=op.multi, variables=variables
+                )
         except WriteFailure as failure:
             entry = failure.entry(op.index)
             entry["op"] = op.op_echo
