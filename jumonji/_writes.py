@@ -169,7 +169,7 @@ def _upsert_doc(
     update: Document | list,
     compiled: CompiledUpdate | PipelineUpdate | None,
 ) -> Document:
-    seed = upsert_seed(spec) if not isinstance(update, list) else {}
+    seed = upsert_seed(spec)
     if compiled is None:
         # replacement
         new = {k: copy_value(v) for k, v in update.items()}  # type: ignore[union-attr]

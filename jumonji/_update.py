@@ -204,6 +204,12 @@ def compile_update(
                 _validate_push_spec(path, value)
             if operator == "$addToSet":
                 _validate_addtoset_spec(path, value)
+            if operator == "$pullAll" and not isinstance(value, list):
+                raise WriteFailure(
+                    BAD_VALUE,
+                    f"$pullAll requires an array argument but was given a "
+                    f"{bson_type_name(value)}",
+                )
             operations.append((operator, path, value))
     _check_conflicts([path for _, path, _ in operations])
     return CompiledUpdate(operations, array_filters)
@@ -751,7 +757,10 @@ def _apply_push(doc: Document, parts: list[str], value: Any, is_insert: bool) ->
         if position is not None:
             pos = int(position)
             if pos < 0:
-                pos = max(0, len(arr) + pos + 1)
+                # MongoDB: -1 inserts before the last element, -2 before second-to-last.
+                # Formula: insert_index = max(0, len(arr) + pos)
+                # e.g. arr=["a","b"] (len=2), pos=-1 → index 1 → ["a","z","b"]
+                pos = max(0, len(arr) + pos)
             arr[pos:pos] = items
         else:
             arr.extend(items)
