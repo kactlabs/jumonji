@@ -182,6 +182,7 @@ class Database(Generic[_DocumentType]):
 
     def _collection_infos(self) -> list[dict[str, Any]]:
         store = self.__client._store()
+        # Use store lock for database-level metadata operations
         with self.__client._store_lock():
             self.__client._check_open()
             names = store.collection_names(self.__name)

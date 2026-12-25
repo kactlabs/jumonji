@@ -294,11 +294,13 @@ class Cursor(Generic[_DocumentType]):
     def __matching_documents(self) -> list[Document]:
         predicate = self.__compiled_predicate()
         collection = self.__collection
-        with collection._lock():
+        # Use read lock for query operations - allows concurrent reads
+        with collection._read_lock():
             data = collection._data()
             if data is None:
                 return []
-            docs = [copy_value(doc) for _, doc in data.iter_docs() if predicate(doc)]
+            # iter_docs() returns snapshots - no need to copy again
+            docs = [doc for _, doc in data.iter_docs() if predicate(doc)]
         return docs
 
     def __execute(self) -> None:
