@@ -225,7 +225,16 @@ class Collection(Generic[_DocumentType]):
     # ---- internal helpers used by Cursor
 
     def _lock(self) -> AbstractContextManager[Any]:
-        return self.__database.client._store_lock()
+        """Get a write lock for this collection."""
+        return self.__database.client._collection_lock_manager().write(
+            self.__database.name, self.__name
+        )
+
+    def _read_lock(self) -> AbstractContextManager[Any]:
+        """Get a read lock for this collection."""
+        return self.__database.client._collection_lock_manager().read(
+            self.__database.name, self.__name
+        )
 
     def _data(self) -> CollectionData | None:
         return self.__database.client._store().get(self.__database.name, self.__name)
@@ -547,7 +556,7 @@ class Collection(Generic[_DocumentType]):
         kwargs.pop("maxTimeMS", None)
         if kwargs:
             raise command_failure(40415, f"BSON field 'count.{next(iter(kwargs))}' is an unknown field.")
-        with self._lock():
+        with self._read_lock():
             self.__database.client._check_open()
             data = self._data()
             return 0 if data is None else len(data.docs)
@@ -573,7 +582,7 @@ class Collection(Generic[_DocumentType]):
         predicate = compile_filter(spec)
         parts = key.split(".")
         values: list[Any] = []
-        with self._lock():
+        with self._read_lock():
             self.__database.client._check_open()
             data = self._data()
             if data is not None:
@@ -690,7 +699,7 @@ class Collection(Generic[_DocumentType]):
         self, session: Any | None = None, comment: Any | None = None
     ) -> CommandCursor[MutableMapping[str, Any]]:
         _reject_common(session=session)
-        with self._lock():
+        with self._read_lock():
             self.__database.client._check_open()
             data = self._data()
             specs = [] if data is None else list(data.indexes.values())
@@ -706,7 +715,7 @@ class Collection(Generic[_DocumentType]):
         self, session: Any | None = None, comment: Any | None = None
     ) -> MutableMapping[str, Any]:
         _reject_common(session=session)
-        with self._lock():
+        with self._read_lock():
             self.__database.client._check_open()
             data = self._data()
             specs = [] if data is None else list(data.indexes.values())
@@ -739,7 +748,8 @@ class Collection(Generic[_DocumentType]):
             )
         db_name = self.__database.name
         store = self.__database.client._store()
-        with self._lock():
+        # Use store-wide lock for rename since it affects collection metadata
+        with self.__database.client._store_lock():
             self.__database.client._check_open()
             if store.get(db_name, self.__name) is None:
                 raise command_failure(
