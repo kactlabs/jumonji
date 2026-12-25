@@ -96,7 +96,6 @@ def _reject_common(
     _reject("session", session, "J20")
     _reject("collation", collation, COLLATION_SPEC_ID)
     _reject("hint", hint, "J12")
-    _reject("array_filters", array_filters, "J05")
     _reject("sort", sort, "J06")
 
 
@@ -298,17 +297,22 @@ class Collection(Generic[_DocumentType]):
     def _update(
         self,
         filter: Any,
-        update: Mapping[str, Any],
+        update: Mapping[str, Any] | list,
         upsert: bool,
         multi: bool,
         replacement: bool,
         let: Mapping[str, Any] | None = None,
+        array_filters: list[Mapping[str, Any]] | None = None,
     ) -> UpdateResult:
         _check_mapping("filter", filter)
         if not isinstance(upsert, bool):
             raise TypeError("upsert must be True or False")
         spec = encode_document(filter)
-        encoded = encode_document(update)
+        # Pipeline-style updates are lists; skip encode_document for them.
+        if isinstance(update, list):
+            encoded: Any = update
+        else:
+            encoded = encode_document(update)
         variables = evaluate_let(let)
         outcome = self._write(
             lambda: execute_update(
@@ -320,6 +324,7 @@ class Collection(Generic[_DocumentType]):
                 upsert=upsert,
                 replacement=replacement,
                 variables=variables,
+                array_filters=array_filters,
             )
         )
         raw: dict[str, Any] = {"n": 1 if outcome.upserted else outcome.matched}
@@ -342,10 +347,12 @@ class Collection(Generic[_DocumentType]):
         sort: Mapping[str, Any] | None = None,
         comment: Any | None = None,
     ) -> UpdateResult:
-        _reject_common(session, collation, hint, let, array_filters, sort)
+        _reject_common(session, collation, hint, let, sort=sort)
         validate_update_spec(update)
-        assert isinstance(update, Mapping)
-        return self._update(filter, update, upsert, multi=False, replacement=False, let=let)
+        return self._update(
+            filter, update, upsert, multi=False, replacement=False,
+            let=let, array_filters=array_filters,
+        )
 
     def update_many(
         self,
@@ -360,10 +367,12 @@ class Collection(Generic[_DocumentType]):
         let: Mapping[str, Any] | None = None,
         comment: Any | None = None,
     ) -> UpdateResult:
-        _reject_common(session, collation, hint, let, array_filters)
+        _reject_common(session, collation, hint, let)
         validate_update_spec(update)
-        assert isinstance(update, Mapping)
-        return self._update(filter, update, upsert, multi=True, replacement=False, let=let)
+        return self._update(
+            filter, update, upsert, multi=True, replacement=False,
+            let=let, array_filters=array_filters,
+        )
 
     def replace_one(
         self,
@@ -443,21 +452,24 @@ class Collection(Generic[_DocumentType]):
             _reject_common(
                 collation=request._collation,
                 hint=request._hint,
-                array_filters=request._array_filters,
                 sort=request._sort,
             )
             validate_update_spec(request._doc)
-            assert isinstance(request._doc, Mapping)
             upsert = bool(request._upsert)
             echo = {"q": request._filter, "u": request._doc, "multi": request.multi, "upsert": upsert}
+            encoded_update: Any = (
+                request._doc if isinstance(request._doc, list)
+                else encode_document(request._doc)
+            )
             return BulkOp(
                 index,
                 "update",
                 echo,
                 spec=encode_document(request._filter),
-                update=encode_document(request._doc),
+                update=encoded_update,
                 multi=request.multi,
                 upsert=upsert,
+                array_filters=request._array_filters,
             )
         if isinstance(request, ReplaceOne):
             _reject_common(collation=request._collation, hint=request._hint, sort=request._sort)
