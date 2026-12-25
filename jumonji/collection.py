@@ -99,6 +99,14 @@ def _reject_common(
     _reject("sort", sort, "J06")
 
 
+def _encode_array_filters(array_filters: Any) -> list[Mapping[str, Any]] | None:
+    if array_filters is None:
+        return None
+    if not isinstance(array_filters, list):
+        raise TypeError("array_filters must be a list")
+    return [encode_document(f) for f in array_filters]
+
+
 def _index_name(keys: list[tuple[str, int]]) -> str:
     return "_".join(f"{field}_{direction}" for field, direction in keys)
 
@@ -323,6 +331,7 @@ class Collection(Generic[_DocumentType]):
         else:
             encoded = encode_document(update)
         variables = evaluate_let(let)
+        encoded_filters = _encode_array_filters(array_filters)
         outcome = self._write(
             lambda: execute_update(
                 self._data,
@@ -333,7 +342,7 @@ class Collection(Generic[_DocumentType]):
                 upsert=upsert,
                 replacement=replacement,
                 variables=variables,
-                array_filters=array_filters,
+                array_filters=encoded_filters,
             )
         )
         raw: dict[str, Any] = {"n": 1 if outcome.upserted else outcome.matched}
@@ -458,14 +467,13 @@ class Collection(Generic[_DocumentType]):
         if isinstance(request, InsertOne):
             return BulkOp(index, "insert", request._doc, doc=prepare_insert(request._doc))
         if isinstance(request, (UpdateOne, UpdateMany)):
-            _reject_common(
-                collation=request._collation,
-                hint=request._hint,
-                sort=request._sort,
-            )
+            _reject_common(collation=request._collation, hint=request._hint, sort=request._sort)
             validate_update_spec(request._doc)
             upsert = bool(request._upsert)
             echo = {"q": request._filter, "u": request._doc, "multi": request.multi, "upsert": upsert}
+            if request._array_filters is not None:
+                echo["arrayFilters"] = request._array_filters
+            # Pipeline-style updates are lists of stages and are not encoded as a document.
             encoded_update: Any = (
                 request._doc if isinstance(request._doc, list)
                 else encode_document(request._doc)
@@ -478,7 +486,7 @@ class Collection(Generic[_DocumentType]):
                 update=encoded_update,
                 multi=request.multi,
                 upsert=upsert,
-                array_filters=request._array_filters,
+                array_filters=_encode_array_filters(request._array_filters),
             )
         if isinstance(request, ReplaceOne):
             _reject_common(collation=request._collation, hint=request._hint, sort=request._sort)
