@@ -18,7 +18,9 @@ from typing import Any
 from jumonji._codes import DUPLICATE_KEY, INVALID_ID_FIELD, WriteFailure
 from jumonji._compare import hashable
 from jumonji._format import mongo_repr
+from jumonji._locks import CollectionLockManager, StoreLock
 from jumonji._query import resolve
+from jumonji._snapshot import SnapshotManager
 from jumonji._values import Document
 
 ID_INDEX_NAME = "_id_"
@@ -74,6 +76,7 @@ class CollectionData:
     docs: dict[Hashable, Document] = field(default_factory=dict)
     indexes: dict[str, IndexSpec] = field(default_factory=dict)
     unique_maps: dict[str, dict[Hashable, Hashable]] = field(default_factory=dict)
+    _snapshots: SnapshotManager = field(default_factory=SnapshotManager)
 
     def __post_init__(self) -> None:
         if ID_INDEX_NAME not in self.indexes:
@@ -127,6 +130,7 @@ class CollectionData:
             raise self.duplicate(self.indexes[ID_INDEX_NAME], doc)
         new_keys = self._check_unique(doc_key, doc)
         self.docs[doc_key] = doc
+        self._snapshots.put(doc_key, doc)
         for name, keys in new_keys.items():
             for key in keys:
                 self.unique_maps[name][key] = doc_key
@@ -135,16 +139,27 @@ class CollectionData:
         new_keys = self._check_unique(doc_key, doc)
         self._remove_keys(doc_key, self.docs[doc_key])
         self.docs[doc_key] = doc
+        self._snapshots.put(doc_key, doc)
         for name, keys in new_keys.items():
             for key in keys:
                 self.unique_maps[name][key] = doc_key
 
     def delete(self, doc_key: Hashable) -> None:
         doc = self.docs.pop(doc_key)
+        self._snapshots.remove(doc_key)
         self._remove_keys(doc_key, doc)
 
     def iter_docs(self) -> Iterator[tuple[Hashable, Document]]:
-        return iter(list(self.docs.items()))
+        """Iterate over document snapshots without locking.
+        
+        Returns a consistent view of documents at the time of the call.
+        The returned documents are read-only views and should not be modified.
+        """
+        return iter(self._snapshots.view_all())
+
+    def get_doc(self, doc_key: Hashable) -> Document | None:
+        """Get a document by key, returning a copy."""
+        return self._snapshots.get(doc_key)
 
     # ---- index operations
 
@@ -166,16 +181,29 @@ class CollectionData:
 
 
 class MemoryStore:
-    """Databases and collections held in process memory, guarded by one lock."""
+    """Databases and collections held in process memory with collection-level locking.
+    
+    Uses read-write locks at the collection level for better concurrency:
+    - Multiple concurrent readers per collection
+    - Exclusive writer per collection
+    - Store-wide lock only for database-level operations
+    """
 
     def __init__(self) -> None:
-        self.lock = threading.RLock()
+        self.lock = StoreLock()
+        self._lock_manager = CollectionLockManager()
         self._databases: dict[str, dict[str, CollectionData]] = {}
 
+    def get_collection_lock_manager(self) -> CollectionLockManager:
+        """Get the lock manager for collection-level locking."""
+        return self._lock_manager
+
     def get(self, db_name: str, coll_name: str) -> CollectionData | None:
+        """Get collection data. This should be called within appropriate lock context."""
         return self._databases.get(db_name, {}).get(coll_name)
 
     def ensure(self, db_name: str, coll_name: str) -> CollectionData:
+        """Ensure a collection exists. This should be called within write lock context."""
         collections = self._databases.setdefault(db_name, {})
         data = collections.get(coll_name)
         if data is None:
@@ -184,25 +212,35 @@ class MemoryStore:
         return data
 
     def drop_collection(self, db_name: str, coll_name: str) -> CollectionData | None:
+        """Drop a collection. This should be called within store lock context."""
         collections = self._databases.get(db_name)
         if collections is None:
             return None
         data = collections.pop(coll_name, None)
+        if data is not None:
+            self._lock_manager.remove_lock(db_name, coll_name)
         if not collections:
             del self._databases[db_name]
         return data
 
     def rename_collection(self, db_name: str, old: str, new: str) -> None:
+        """Rename a collection. This should be called within store lock context."""
         collections = self._databases[db_name]
         data = collections.pop(old)
         data.namespace = f"{db_name}.{new}"
         collections[new] = data
+        # Clean up old lock and let new one be created on demand
+        self._lock_manager.remove_lock(db_name, old)
 
     def drop_database(self, db_name: str) -> None:
+        """Drop a database. This should be called within store lock context."""
         self._databases.pop(db_name, None)
+        self._lock_manager.remove_database_locks(db_name)
 
     def database_names(self) -> list[str]:
+        """List database names. This should be called within store lock context."""
         return [name for name, colls in self._databases.items() if colls]
 
     def collection_names(self, db_name: str) -> list[str]:
+        """List collection names. This should be called within store lock context."""
         return list(self._databases.get(db_name, {}))
