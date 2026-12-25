@@ -98,4 +98,8 @@ def copy_value(value: Any) -> Any:
         return {k: copy_value(v) for k, v in value.items()}
     if isinstance(value, list):
         return [copy_value(v) for v in value]
+    if isinstance(value, bytes):
+        return bytes(value)
+    return value
+
     return value

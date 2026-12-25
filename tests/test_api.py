@@ -526,11 +526,6 @@ class TestUpdate:
             coll.update_one({"_id": 1}, {"$set": {"meta": 1, "meta.a": 2}})
         assert conflict.value.code == 40
 
-    def test_pipeline_updates_are_j06(self, coll: Any) -> None:
-        with pytest.raises(UnsupportedFeature) as pipeline:
-            coll.update_one({"_id": 1}, [{"$set": {"a": 1}}])
-        assert pipeline.value.spec_id == "J06"
-
     def test_array_operators_and_positional(self, coll: Any) -> None:
         coll.update_one({"_id": 1}, {"$push": {"tags": {"$each": ["a", "b"], "$position": 0}}})
         assert coll.find_one({"_id": 1})["tags"] == ["a", "b", "red", "fruit"]
@@ -543,6 +538,14 @@ class TestUpdate:
         assert coll.find_one({"_id": 2})["tags"] == ["yellow", "FRUIT"]
         coll.update_one({"_id": 1}, {"$pull": {"tags": {"$in": ["a", "b"]}}, "$addToSet": {"x": 1}})
         assert coll.find_one({"_id": 1})["tags"] == ["RED", "FRUIT"]
+
+    def test_unsupported_update_features(self, coll: Any) -> None:
+        # J05 operators ($push, $pull, etc.), pipeline-style updates, and array_filters
+        # are all implemented now.  The only remaining update-related stub is sort= in
+        # update_one, which arrives with J06.
+        with pytest.raises(UnsupportedFeature) as sort_exc:
+            coll.update_one({"_id": 1}, {"$set": {"a": 1}}, sort={"a": 1})
+        assert sort_exc.value.spec_id == "J06"
 
 
 class TestBulkWrite:

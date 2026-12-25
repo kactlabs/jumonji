@@ -233,7 +233,16 @@ class Collection(Generic[_DocumentType]):
     # ---- internal helpers used by Cursor
 
     def _lock(self) -> AbstractContextManager[Any]:
-        return self.__database.client._store_lock()
+        """Get a write lock for this collection."""
+        return self.__database.client._collection_lock_manager().write(
+            self.__database.name, self.__name
+        )
+
+    def _read_lock(self) -> AbstractContextManager[Any]:
+        """Get a read lock for this collection."""
+        return self.__database.client._collection_lock_manager().read(
+            self.__database.name, self.__name
+        )
 
     def _data(self) -> CollectionData | None:
         return self.__database.client._store().get(self.__database.name, self.__name)
@@ -305,7 +314,7 @@ class Collection(Generic[_DocumentType]):
     def _update(
         self,
         filter: Any,
-        update: Mapping[str, Any],
+        update: Mapping[str, Any] | list,
         upsert: bool,
         multi: bool,
         replacement: bool,
@@ -316,7 +325,11 @@ class Collection(Generic[_DocumentType]):
         if not isinstance(upsert, bool):
             raise TypeError("upsert must be True or False")
         spec = encode_document(filter)
-        encoded = encode_document(update)
+        # Pipeline-style updates are lists; skip encode_document for them.
+        if isinstance(update, list):
+            encoded: Any = update
+        else:
+            encoded = encode_document(update)
         variables = evaluate_let(let)
         encoded_filters = _encode_array_filters(array_filters)
         outcome = self._write(
@@ -352,12 +365,11 @@ class Collection(Generic[_DocumentType]):
         sort: Mapping[str, Any] | None = None,
         comment: Any | None = None,
     ) -> UpdateResult:
-        _reject_common(session, collation, hint, let, array_filters, sort)
+        _reject_common(session, collation, hint, let, sort=sort)
         validate_update_spec(update)
-        assert isinstance(update, Mapping)
         return self._update(
-            filter, update, upsert, multi=False, replacement=False, let=let,
-            array_filters=array_filters,
+            filter, update, upsert, multi=False, replacement=False,
+            let=let, array_filters=array_filters,
         )
 
     def update_many(
@@ -373,12 +385,11 @@ class Collection(Generic[_DocumentType]):
         let: Mapping[str, Any] | None = None,
         comment: Any | None = None,
     ) -> UpdateResult:
-        _reject_common(session, collation, hint, let, array_filters)
+        _reject_common(session, collation, hint, let)
         validate_update_spec(update)
-        assert isinstance(update, Mapping)
         return self._update(
-            filter, update, upsert, multi=True, replacement=False, let=let,
-            array_filters=array_filters,
+            filter, update, upsert, multi=True, replacement=False,
+            let=let, array_filters=array_filters,
         )
 
     def replace_one(
@@ -458,17 +469,21 @@ class Collection(Generic[_DocumentType]):
         if isinstance(request, (UpdateOne, UpdateMany)):
             _reject_common(collation=request._collation, hint=request._hint, sort=request._sort)
             validate_update_spec(request._doc)
-            assert isinstance(request._doc, Mapping)
             upsert = bool(request._upsert)
             echo = {"q": request._filter, "u": request._doc, "multi": request.multi, "upsert": upsert}
             if request._array_filters is not None:
                 echo["arrayFilters"] = request._array_filters
+            # Pipeline-style updates are lists of stages and are not encoded as a document.
+            encoded_update: Any = (
+                request._doc if isinstance(request._doc, list)
+                else encode_document(request._doc)
+            )
             return BulkOp(
                 index,
                 "update",
                 echo,
                 spec=encode_document(request._filter),
-                update=encode_document(request._doc),
+                update=encoded_update,
                 multi=request.multi,
                 upsert=upsert,
                 array_filters=_encode_array_filters(request._array_filters),
@@ -549,7 +564,7 @@ class Collection(Generic[_DocumentType]):
         kwargs.pop("maxTimeMS", None)
         if kwargs:
             raise command_failure(40415, f"BSON field 'count.{next(iter(kwargs))}' is an unknown field.")
-        with self._lock():
+        with self._read_lock():
             self.__database.client._check_open()
             data = self._data()
             return 0 if data is None else len(data.docs)
@@ -575,7 +590,7 @@ class Collection(Generic[_DocumentType]):
         predicate = compile_filter(spec)
         parts = key.split(".")
         values: list[Any] = []
-        with self._lock():
+        with self._read_lock():
             self.__database.client._check_open()
             data = self._data()
             if data is not None:
@@ -692,7 +707,7 @@ class Collection(Generic[_DocumentType]):
         self, session: Any | None = None, comment: Any | None = None
     ) -> CommandCursor[MutableMapping[str, Any]]:
         _reject_common(session=session)
-        with self._lock():
+        with self._read_lock():
             self.__database.client._check_open()
             data = self._data()
             specs = [] if data is None else list(data.indexes.values())
@@ -708,7 +723,7 @@ class Collection(Generic[_DocumentType]):
         self, session: Any | None = None, comment: Any | None = None
     ) -> MutableMapping[str, Any]:
         _reject_common(session=session)
-        with self._lock():
+        with self._read_lock():
             self.__database.client._check_open()
             data = self._data()
             specs = [] if data is None else list(data.indexes.values())
@@ -741,7 +756,8 @@ class Collection(Generic[_DocumentType]):
             )
         db_name = self.__database.name
         store = self.__database.client._store()
-        with self._lock():
+        # Use store-wide lock for rename since it affects collection metadata
+        with self.__database.client._store_lock():
             self.__database.client._check_open()
             if store.get(db_name, self.__name) is None:
                 raise command_failure(

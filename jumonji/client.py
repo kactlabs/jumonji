@@ -140,7 +140,11 @@ class JumonjiClient(Generic[_DocumentType]):
         return self.__store
 
     def _store_lock(self) -> AbstractContextManager[Any]:
-        return self.__store.lock
+        return self.__store.lock.acquire()
+
+    def _collection_lock_manager(self) -> Any:
+        """Get the collection-level lock manager for fine-grained locking."""
+        return self.__store.get_collection_lock_manager()
 
     def _check_open(self) -> None:
         if self.__closed:
@@ -234,7 +238,7 @@ class JumonjiClient(Generic[_DocumentType]):
     ) -> list[str]:
         if session is not None:
             raise UnsupportedFeature("session=", "J20")
-        with self.__store.lock:
+        with self.__store.lock.acquire():
             self._check_open()
             return self.__store.database_names()
 
@@ -265,7 +269,7 @@ class JumonjiClient(Generic[_DocumentType]):
         if not isinstance(name, str):
             raise TypeError("name_or_database must be an instance of str or a Database")
         validate_database_name(name)
-        with self.__store.lock:
+        with self.__store.lock.acquire():
             self._check_open()
             self.__store.drop_database(name)
 

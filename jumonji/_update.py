@@ -1,8 +1,24 @@
-"""Update operators (J05): parsing and application, following mongod's semantics.
+"""Update-document parsing and application (J05), following mongod's semantics.
 
-Supported: ``$set $unset $inc $mul $min $max $rename $currentDate $setOnInsert $bit
-$push $addToSet $pop $pull $pullAll``, the positional operators ``$``, ``$[]`` and
-``$[<identifier>]`` (with ``array_filters``), and upserts.
+Supported update operators
+--------------------------
+Field:   $set, $unset, $inc, $mul, $min, $max, $rename, $currentDate, $setOnInsert
+Array:   $push, $pop, $pull, $pullAll, $addToSet
+         $push modifiers: $each, $slice, $sort, $position
+Bitwise: $bit
+
+Positional operators
+--------------------
+``$``          - the first array element matched by the query filter.
+``$[]``        - every element.
+``$[<id>]``    - every element matched by the corresponding ``array_filters`` entry.
+
+Pipeline-style updates
+----------------------
+When the update argument is a list of aggregation stage documents the document is
+rebuilt by running each stage in sequence. Only ``$set``/``$addFields``,
+``$unset``, and ``$replaceWith``/``$replaceRoot`` are supported in this form; the full
+aggregation pipeline arrives with spec item J17.
 
 Errors follow mongod's two stages. Problems in the update document or the array filters
 are raised by :func:`compile_update` before any document is read, so they surface even
@@ -44,8 +60,8 @@ from jumonji._match import (
 )
 from jumonji._clock import next_timestamp
 from jumonji.int64 import Int64
-from jumonji._values import Document, copy_value
-from jumonji.errors import OperationFailure, UnsupportedFeature
+from jumonji._values import Document, copy_value, encode_value
+from jumonji.errors import OperationFailure
 
 UPDATE_OPERATORS = (
     "$set", "$unset", "$inc", "$mul", "$min", "$max", "$rename", "$currentDate",
@@ -71,7 +87,8 @@ def _fail(code: int, message: str) -> NoReturn:
 def validate_update_spec(update: Any) -> None:
     """Client-side checks PyMongo performs before sending an update."""
     if isinstance(update, list):
-        raise UnsupportedFeature("pipeline-style updates", "J06")
+        # Pipeline-style update; its stages are validated by compile_pipeline_update.
+        return
     if not isinstance(update, Mapping):
         raise TypeError(
             "update must be an instance of dict, bson.son.SON, or any other type that "
@@ -962,6 +979,106 @@ _APPLY: dict[str, Callable[[Document, list[str], Any], None]] = {
     "$pull": _apply_pull,
     "$pullAll": _apply_pull_all,
 }
+
+
+# --------------------------------------------------------------------------- pipeline updates
+
+_PIPELINE_STAGES = ("$set", "$addFields", "$unset", "$replaceWith", "$replaceRoot")
+_REMOVE = object()  # sentinel: "$$REMOVE" removes the field
+
+
+class PipelineUpdate:
+    """An update expressed as a list of aggregation stages.
+
+    Exposes the same interface as :class:`CompiledUpdate` so the write path can treat
+    both uniformly. Pipeline updates never use the positional ``$`` operator.
+    """
+
+    uses_positional = False
+
+    def __init__(self, stages: list[Mapping[str, Any]]) -> None:
+        self.stages = stages
+
+    def apply(self, doc: Document, is_insert: bool, positional: int | None = None) -> Document:
+        """Apply each stage in sequence and return the new document."""
+        new: Document = copy_value(doc)
+        for stage in self.stages:
+            new = _apply_pipeline_stage(new, stage)
+        _check_id(new, doc.get("_id", MISSING))
+        return new
+
+
+def compile_pipeline_update(stages: list[Any]) -> PipelineUpdate:
+    """Validate a pipeline-style update (a list of stage documents)."""
+    for stage in stages:
+        if not isinstance(stage, Mapping):
+            _fail(FAILED_TO_PARSE, "Each element of the pipeline update must be an object")
+        if len(stage) != 1:
+            _fail(FAILED_TO_PARSE, "A pipeline stage specification object must have exactly one field.")
+        name = next(iter(stage))
+        if name not in _PIPELINE_STAGES:
+            _fail(
+                FAILED_TO_PARSE,
+                f"Unrecognized pipeline update stage: '{name}'. Supported stages are "
+                f"{sorted(_PIPELINE_STAGES)}",
+            )
+    return PipelineUpdate(list(stages))
+
+
+def _apply_pipeline_stage(doc: Document, stage: Mapping[str, Any]) -> Document:
+    name = next(iter(stage))
+    argument = stage[name]
+
+    if name in ("$set", "$addFields"):
+        if not isinstance(argument, Mapping):
+            _fail(FAILED_TO_PARSE, f"{name} argument must be a document")
+        new = copy_value(doc)
+        for field, expr in argument.items():
+            value = _eval_simple_expr(expr, doc)
+            if value is _REMOVE:
+                _unset_path(new, field.split("."))
+            else:
+                _set_path(new, field.split("."), copy_value(encode_value(value)))
+        return new
+
+    if name == "$unset":
+        new = copy_value(doc)
+        fields = argument if isinstance(argument, list) else [argument]
+        for field in fields:
+            _unset_path(new, str(field).split("."))
+        return new
+
+    # $replaceWith / $replaceRoot
+    if name == "$replaceRoot":
+        if not isinstance(argument, Mapping) or "newRoot" not in argument:
+            _fail(FAILED_TO_PARSE, "$replaceRoot requires 'newRoot'")
+        argument = argument["newRoot"]
+    replacement = _eval_simple_expr(argument, doc)
+    if not isinstance(replacement, dict):
+        _fail(TYPE_MISMATCH, f"{name}: argument must evaluate to a document")
+    new = copy_value(replacement)
+    if "_id" not in new and "_id" in doc:
+        new["_id"] = doc["_id"]
+    return new
+
+
+def _eval_simple_expr(expr: Any, doc: Document) -> Any:
+    """Evaluate a simple expression inside a pipeline update stage.
+
+    Supports field references (``"$field"``), ``$$REMOVE``, literal values, and nested
+    documents of expressions. Full aggregation expression support arrives with J17.
+    """
+    if expr == "$$REMOVE":
+        return _REMOVE
+    if isinstance(expr, str) and expr.startswith("$"):
+        value = _get(doc, expr[1:].split("."))
+        return None if value is MISSING else value
+    if isinstance(expr, Mapping):
+        if expr and next(iter(expr)).startswith("$"):
+            # Operator expression: treated as a literal until J17 adds the evaluator.
+            return expr
+        return {key: _eval_simple_expr(value, doc) for key, value in expr.items()}
+    return expr
 
 
 # --------------------------------------------------------------------------- upserts

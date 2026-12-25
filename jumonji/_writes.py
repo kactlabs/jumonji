@@ -24,7 +24,14 @@ from jumonji._format import mongo_repr
 from jumonji._match import Predicate, compile_filter
 from jumonji._positional import positional_index
 from jumonji._store import CollectionData, check_id
-from jumonji._update import IMMUTABLE_ID_MESSAGE, CompiledUpdate, compile_update, upsert_seed
+from jumonji._update import (
+    IMMUTABLE_ID_MESSAGE,
+    CompiledUpdate,
+    PipelineUpdate,
+    compile_pipeline_update,
+    compile_update,
+    upsert_seed,
+)
 from jumonji._values import Document, copy_value, encode_document
 from jumonji.errors import OperationFailure
 from jumonji.objectid import ObjectId
@@ -84,7 +91,7 @@ def execute_update(
     get: DataGetter,
     ensure: DataEnsurer,
     spec: Document,
-    update: Document,
+    update: Document | list,
     *,
     multi: bool,
     upsert: bool,
@@ -96,7 +103,13 @@ def execute_update(
         # mongod creates the collection for an upsert before parsing the update, so the
         # collection exists even when the upsert then fails.
         ensure()
-    compiled = None if replacement else compile_update(update, array_filters)
+    compiled: CompiledUpdate | PipelineUpdate | None
+    if isinstance(update, list):
+        compiled = compile_pipeline_update(update)
+    elif replacement:
+        compiled = None
+    else:
+        compiled = compile_update(update, array_filters)
     predicate = _compile_write_filter(spec, variables)
     outcome = UpdateOutcome()
     try:
@@ -143,10 +156,15 @@ def _replacement_doc(doc: Document, replacement: Document) -> Document:
     return {"_id": doc["_id"], **body}
 
 
-def _upsert_doc(spec: Document, update: Document, compiled: CompiledUpdate | None) -> Document:
+def _upsert_doc(
+    spec: Document,
+    update: Document | list,
+    compiled: CompiledUpdate | PipelineUpdate | None,
+) -> Document:
     seed = upsert_seed(spec)
     if compiled is None:
-        new = {k: copy_value(v) for k, v in update.items()}
+        # replacement
+        new = {k: copy_value(v) for k, v in update.items()}  # type: ignore[union-attr]
         if "_id" in seed:
             if "_id" in new and not identical(new["_id"], seed["_id"]):
                 raise WriteFailure(IMMUTABLE_FIELD, IMMUTABLE_ID_MESSAGE)
