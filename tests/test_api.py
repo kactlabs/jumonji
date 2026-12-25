@@ -527,14 +527,12 @@ class TestUpdate:
         assert conflict.value.code == 40
 
     def test_unsupported_update_features(self, coll: Any) -> None:
-        with pytest.raises(UnsupportedFeature) as push:
-            coll.update_one({"_id": 1}, {"$push": {"tags": "x"}})
-        assert push.value.spec_id == "J05"
-        with pytest.raises(UnsupportedFeature) as pipeline:
-            coll.update_one({"_id": 1}, [{"$set": {"a": 1}}])
-        assert pipeline.value.spec_id == "J06"
-        with pytest.raises(UnsupportedFeature):
-            coll.update_many({}, {"$set": {"tags.$[x]": 1}}, array_filters=[{"x": 1}])
+        # J05 operators ($push, $pull, etc.), pipeline-style updates, and array_filters
+        # are all implemented now.  The only remaining update-related stub is sort= in
+        # update_one, which arrives with J06.
+        with pytest.raises(UnsupportedFeature) as sort_exc:
+            coll.update_one({"_id": 1}, {"$set": {"a": 1}}, sort={"a": 1})
+        assert sort_exc.value.spec_id == "J06"
 
 
 class TestBulkWrite:
