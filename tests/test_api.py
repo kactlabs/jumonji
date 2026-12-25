@@ -526,15 +526,23 @@ class TestUpdate:
             coll.update_one({"_id": 1}, {"$set": {"meta": 1, "meta.a": 2}})
         assert conflict.value.code == 40
 
-    def test_unsupported_update_features(self, coll: Any) -> None:
-        with pytest.raises(UnsupportedFeature) as push:
-            coll.update_one({"_id": 1}, {"$push": {"tags": "x"}})
-        assert push.value.spec_id == "J05"
+    def test_pipeline_updates_are_j06(self, coll: Any) -> None:
         with pytest.raises(UnsupportedFeature) as pipeline:
             coll.update_one({"_id": 1}, [{"$set": {"a": 1}}])
         assert pipeline.value.spec_id == "J06"
-        with pytest.raises(UnsupportedFeature):
-            coll.update_many({}, {"$set": {"tags.$[x]": 1}}, array_filters=[{"x": 1}])
+
+    def test_array_operators_and_positional(self, coll: Any) -> None:
+        coll.update_one({"_id": 1}, {"$push": {"tags": {"$each": ["a", "b"], "$position": 0}}})
+        assert coll.find_one({"_id": 1})["tags"] == ["a", "b", "red", "fruit"]
+        coll.update_one({"_id": 1, "tags": "red"}, {"$set": {"tags.$": "RED"}})
+        # Like mongod, $[t] requires the array to exist in every matched document.
+        coll.update_many(
+            {"tags": {"$exists": True}}, {"$set": {"tags.$[t]": "FRUIT"}}, array_filters=[{"t": "fruit"}]
+        )
+        assert coll.find_one({"_id": 1})["tags"] == ["a", "b", "RED", "FRUIT"]
+        assert coll.find_one({"_id": 2})["tags"] == ["yellow", "FRUIT"]
+        coll.update_one({"_id": 1}, {"$pull": {"tags": {"$in": ["a", "b"]}}, "$addToSet": {"x": 1}})
+        assert coll.find_one({"_id": 1})["tags"] == ["RED", "FRUIT"]
 
 
 class TestBulkWrite:

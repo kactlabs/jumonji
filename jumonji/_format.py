@@ -92,7 +92,7 @@ def mongo_repr(value: Any) -> str:
     if isinstance(value, float):
         return _format_double(value)
     if isinstance(value, Decimal128):
-        return f'NumberDecimal("{value}")'
+        return str(value)
     if isinstance(value, str):
         escaped = value.replace("\\", "\\\\").replace('"', '\\"')
         return f'"{escaped}"'
@@ -115,7 +115,7 @@ def mongo_repr(value: Any) -> str:
     if isinstance(value, Timestamp):
         return f"Timestamp({value.time}, {value.inc})"
     if isinstance(value, re.Pattern):
-        return f"/{value.pattern}/{bson_regex_flags(value).replace('u', '')}"
+        return f"/{value.pattern}/{bson_regex_flags(value)}"
     if isinstance(value, MinKey):
         return "MinKey"
     if isinstance(value, MaxKey):
