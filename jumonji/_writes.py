@@ -8,8 +8,6 @@ result counts are identical however a write is issued. Errors are raised as
 
 from __future__ import annotations
 
-import threading
-import time
 from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -24,6 +22,7 @@ from jumonji._compare import identical
 from jumonji._expr import Variables
 from jumonji._format import mongo_repr
 from jumonji._match import Predicate, compile_filter
+from jumonji._positional import positional_index
 from jumonji._store import CollectionData, check_id
 from jumonji._update import (
     IMMUTABLE_ID_MESSAGE,
@@ -36,6 +35,7 @@ from jumonji._update import (
 from jumonji._values import Document, copy_value, encode_document
 from jumonji.errors import OperationFailure
 from jumonji.objectid import ObjectId
+from jumonji._clock import next_timestamp
 from jumonji.timestamp import Timestamp
 
 DataGetter = Callable[[], CollectionData | None]
@@ -68,20 +68,6 @@ def _compile_write_filter(spec: Document, variables: Variables | None) -> Predic
 # --------------------------------------------------------------------------- single operations
 
 
-_timestamp_lock = threading.Lock()
-_last_timestamp = (0, 0)
-
-
-def _next_timestamp() -> Timestamp:
-    """A strictly increasing (seconds, increment) pair, like mongod's cluster time."""
-    global _last_timestamp
-    with _timestamp_lock:
-        now = int(time.time())
-        seconds, increment = _last_timestamp
-        _last_timestamp = (now, 1) if now > seconds else (seconds, increment + 1)
-        return Timestamp(*_last_timestamp)
-
-
 def execute_insert(ensure: DataEnsurer, doc: Document) -> None:
     # mongod validates _id before it implicitly creates the collection.
     check_id(doc["_id"])
@@ -89,7 +75,7 @@ def execute_insert(ensure: DataEnsurer, doc: Document) -> None:
     # timestamp when the document is inserted.
     for key, value in doc.items():
         if isinstance(value, Timestamp) and value.time == 0 and value.inc == 0:
-            doc[key] = _next_timestamp()
+            doc[key] = next_timestamp()
     ensure().insert(doc)
 
 
@@ -111,14 +97,15 @@ def execute_update(
     upsert: bool,
     replacement: bool,
     variables: Variables | None = None,
-    array_filters: list | None = None,
+    array_filters: list[Mapping[str, Any]] | None = None,
 ) -> UpdateOutcome:
     if upsert:
         # mongod creates the collection for an upsert before parsing the update, so the
         # collection exists even when the upsert then fails.
         ensure()
+    compiled: CompiledUpdate | PipelineUpdate | None
     if isinstance(update, list):
-        compiled: CompiledUpdate | PipelineUpdate | None = compile_pipeline_update(update)
+        compiled = compile_pipeline_update(update)
     elif replacement:
         compiled = None
     else:
@@ -136,7 +123,12 @@ def execute_update(
                     new = _replacement_doc(doc, update)
                     changed = True
                 else:
-                    new = compiled.apply(doc, is_insert=False)
+                    index = (
+                        positional_index(spec, doc, variables or {})
+                        if compiled.uses_positional
+                        else None
+                    )
+                    new = compiled.apply(doc, is_insert=False, positional=index)
                     changed = not identical(new, doc)
                 if changed:
                     data.replace(doc_key, new)
@@ -218,7 +210,7 @@ class BulkOp:
     multi: bool = False
     upsert: bool = False
     replacement: bool = False
-    array_filters: list | None = None
+    array_filters: list[Any] | None = None
 
 
 def run_bulk(

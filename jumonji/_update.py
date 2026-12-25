@@ -1,4 +1,4 @@
-"""Update-document parsing and application (J05).
+"""Update-document parsing and application (J05), following mongod's semantics.
 
 Supported update operators
 --------------------------
@@ -9,9 +9,9 @@ Bitwise: $bit
 
 Positional operators
 --------------------
-``$``          – the first array element matched by the query filter.
-``$[]``        – every element.
-``$[<id>]``    – every element matched by the corresponding ``array_filters`` entry.
+``$``          - the first array element matched by the query filter.
+``$[]``        - every element.
+``$[<id>]``    - every element matched by the corresponding ``array_filters`` entry.
 
 Pipeline-style updates
 ----------------------
@@ -20,19 +20,24 @@ rebuilt by running each stage in sequence. Only ``$set``/``$addFields``,
 ``$unset``, and ``$replaceWith``/``$replaceRoot`` are supported in this form; the full
 aggregation pipeline arrives with spec item J17.
 
-Errors follow mongod's two stages. Problems in the update document itself are raised by
-:func:`compile_update` before any document is read, so they surface even when nothing
-matches. Problems found while modifying a document are raised by
+Errors follow mongod's two stages. Problems in the update document or the array filters
+are raised by :func:`compile_update` before any document is read, so they surface even
+when nothing matches. Problems found while modifying a document are raised by
 :meth:`CompiledUpdate.apply`. Callers add mongod's "Plan executor" prefix to those.
+
+Operations are applied in sorted path order, as mongod's update tree does, so fields that
+an update creates appear in sorted field-name order.
 """
 
 from __future__ import annotations
 
 import datetime
 import re
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any, NoReturn
 
+from jumonji import _numbers as numbers
 from jumonji._codes import (
     BAD_VALUE,
     CONFLICTING_UPDATE_OPERATORS,
@@ -44,38 +49,45 @@ from jumonji._codes import (
     TYPE_MISMATCH,
     WriteFailure,
 )
-from jumonji import _numbers as numbers
 from jumonji._compare import compare, identical, values_equal
-from jumonji._format import bson_type_name, element_repr, typed_number_repr
-from jumonji._values import Document, copy_value, encode_value
-
-# _match is imported lazily inside functions that need it to avoid a circular import at
-# module load time (_match imports _expr, which imports nothing from _update).
-
-SUPPORTED_UPDATE_OPERATORS = (
-    "$set", "$unset", "$inc", "$mul", "$min", "$max",
-    "$rename", "$currentDate", "$setOnInsert",
-    "$push", "$pop", "$pull", "$pullAll", "$addToSet",
-    "$bit",
+from jumonji._expr import MISSING
+from jumonji._format import bson_type_name, element_repr, mongo_repr, typed_number_repr
+from jumonji._match import (
+    _Compiler,
+    _IndexedArray,
+    _is_operator_document,
+    compile_filter,
 )
+from jumonji._clock import next_timestamp
+from jumonji.int64 import Int64
+from jumonji._values import Document, copy_value, encode_value
+from jumonji.errors import OperationFailure
 
-# Positional path component – $, $[], $[identifier]
-_POSITIONAL = re.compile(r"^\$(\[[^\]]*\])?$")
+UPDATE_OPERATORS = (
+    "$set", "$unset", "$inc", "$mul", "$min", "$max", "$rename", "$currentDate",
+    "$setOnInsert", "$bit", "$push", "$addToSet", "$pop", "$pull", "$pullAll",
+)
+_CREATES_FIELDS = {"$set", "$inc", "$mul", "$min", "$max", "$setOnInsert", "$currentDate",
+                   "$bit", "$push", "$addToSet"}
+_IDENTIFIER_TOKEN = re.compile(r"\$\[([^\]]*)\]")
+_IDENTIFIER_NAME = re.compile(r"[a-z][a-zA-Z0-9]*")
 
 IMMUTABLE_ID_MESSAGE = (
     "Performing an update on the path '_id' would modify the immutable field '_id'"
 )
 
-_UTC = datetime.timezone.utc
+
+def _fail(code: int, message: str) -> NoReturn:
+    raise WriteFailure(code, message)
 
 
-# ══════════════════════════════════════════════════════════════════ client-side checks
+# --------------------------------------------------------------------------- client-side checks
 
 
 def validate_update_spec(update: Any) -> None:
     """Client-side checks PyMongo performs before sending an update."""
     if isinstance(update, list):
-        # Pipeline-style updates are allowed; validated later in compile_pipeline_update.
+        # Pipeline-style update; its stages are validated by compile_pipeline_update.
         return
     if not isinstance(update, Mapping):
         raise TypeError(
@@ -99,348 +111,524 @@ def validate_replacement(replacement: Any) -> None:
         raise ValueError("replacement can not include $ operators")
 
 
-# ══════════════════════════════════════════════════════════════════════════════ helpers
+# --------------------------------------------------------------------------- parsing
 
 
 def _is_number(value: Any) -> bool:
     return numbers.is_number(value)
 
 
-def _get_nested(doc: Document, parts: list[str]) -> tuple[Any, bool]:
-    """Return (value, found). Descends through dicts and integer-indexed lists."""
-    container: Any = doc
-    for part in parts:
-        if isinstance(container, dict):
-            if part not in container:
-                return None, False
-            container = container[part]
-        elif isinstance(container, list) and part.isdigit():
-            idx = int(part)
-            if idx >= len(container):
-                return None, False
-            container = container[idx]
-        else:
-            return None, False
-    return container, True
+def _token(part: str) -> tuple[str, str | None] | None:
+    """Classify a path component: ("first"), ("all"), ("filter", id), or None."""
+    if part == "$":
+        return ("first", None)
+    if part == "$[]":
+        return ("all", None)
+    match = _IDENTIFIER_TOKEN.fullmatch(part)
+    if match:
+        return ("filter", match.group(1))
+    return None
 
 
-# ══════════════════════════════════════════════════════════════════ CompiledUpdate
+@dataclass
+class _Push:
+    each: list[Any]
+    position: int | None = None
+    slice: int | None = None
+    sort: Any = None
+
+
+@dataclass
+class _Operation:
+    operator: str
+    path: str
+    parts: list[str]
+    argument: Any
+    destination: list[str] | None = None  # $rename target
+
+    def sort_key(self) -> tuple[str, ...]:
+        return tuple(self.destination if self.destination is not None else self.parts)
 
 
 class CompiledUpdate:
-    """A parsed and validated operator-based update document."""
+    """A parsed and validated update document."""
 
     def __init__(
         self,
-        operations: list[tuple[str, str, Any]],
-        array_filters: list[Mapping[str, Any]] | None = None,
+        operations: list[_Operation],
+        array_filters: dict[str, Callable[[Any], bool]],
     ) -> None:
-        self.operations = operations
-        self.array_filters = array_filters or []
+        self.operations = sorted(operations, key=_Operation.sort_key)
+        self.array_filters = array_filters
+        self.uses_positional = any("$" in op.parts for op in operations)
 
-    def apply(self, doc: Document, is_insert: bool) -> Document:
-        """Return a modified copy of *doc*.  Raises :class:`WriteFailure` on failure."""
+    def apply(self, doc: Document, is_insert: bool, positional: int | None = None) -> Document:
+        """Return a modified copy of ``doc``. Raises :class:`WriteFailure` on failure."""
         new: Document = copy_value(doc)
-        for operator, path, value in self.operations:
-            parts = _resolve_positional_path(path, doc, self.array_filters)
-            # Dollar-prefixed top-level field check for field operators.
-            if operator in (
-                "$set", "$inc", "$mul", "$min", "$max",
-                "$setOnInsert", "$currentDate", "$bit",
-            ) and parts[0].startswith("$") and not _POSITIONAL.match(parts[0]):
-                raise WriteFailure(
-                    DOLLAR_PREFIXED_FIELD_NAME,
-                    f"The dollar ($) prefixed field '{parts[0]}' in '{path}' is not allowed in "
-                    "the context of an update's replacement document. Consider using an "
-                    "aggregation pipeline with $replaceWith.",
-                )
-            _DISPATCH[operator](new, parts, value, is_insert)
-        if "_id" in doc and ("_id" not in new or not identical(new["_id"], doc["_id"])):
-            raise WriteFailure(IMMUTABLE_FIELD, IMMUTABLE_ID_MESSAGE)
+        original_id = doc.get("_id", MISSING)
+        for op in self.operations:
+            if op.operator == "$rename":
+                _apply_rename(new, op)
+                _check_id(new, original_id)
+                continue
+            targets = self._expand(new, op.parts, positional)
+            if op.operator == "$setOnInsert" and not is_insert:
+                continue
+            for parts in targets:
+                if op.operator in _CREATES_FIELDS and parts[0].startswith("$"):
+                    _fail(
+                        DOLLAR_PREFIXED_FIELD_NAME,
+                        f"The dollar ($) prefixed field '{parts[0]}' in '{op.path}' is not "
+                        "allowed in the context of an update's replacement document. Consider "
+                        "using an aggregation pipeline with $replaceWith.",
+                    )
+                _APPLY[op.operator](new, parts, op.argument)
+            _check_id(new, original_id)
         return new
 
+    def _expand(self, doc: Document, parts: list[str], positional: int | None) -> list[list[str]]:
+        """Resolve positional components to concrete paths for this document."""
+        results: list[list[str]] = [[]]
+        for part in parts:
+            token = _token(part)
+            if token is None:
+                results = [r + [part] for r in results]
+                continue
+            kind, identifier = token
+            if kind == "first":
+                if positional is None:
+                    _fail(BAD_VALUE, "The positional operator did not find the match needed from the query.")
+                results = [r + [str(positional)] for r in results]
+                continue
+            expanded: list[list[str]] = []
+            for prefix in results:
+                value = _get(doc, prefix)
+                if value is MISSING:
+                    _fail(
+                        BAD_VALUE,
+                        f"The path '{'.'.join(prefix)}' must exist in the document in order "
+                        "to apply array updates.",
+                    )
+                if not isinstance(value, list):
+                    _fail(
+                        BAD_VALUE,
+                        f"Cannot apply array updates to non-array element {prefix[-1]}: "
+                        f"{mongo_repr(value)}",
+                    )
+                for index, element in enumerate(value):
+                    if kind == "all" or self.array_filters[identifier or ""](element):
+                        expanded.append(prefix + [str(index)])
+            results = expanded
+        return results
 
-# ══════════════════════════════════════════════════════════════════════════ parsing
+
+def _check_id(doc: Document, original_id: Any) -> None:
+    """mongod checks the immutable _id after each operation, in path order."""
+    if original_id is MISSING:
+        return
+    if "_id" not in doc or not identical(doc["_id"], original_id):
+        _fail(IMMUTABLE_FIELD, IMMUTABLE_ID_MESSAGE)
 
 
 def compile_update(
-    update: Mapping[str, Any],
-    array_filters: list[Mapping[str, Any]] | None = None,
+    update: Mapping[str, Any], array_filters: list[Mapping[str, Any]] | None = None
 ) -> CompiledUpdate:
-    """Parse an operator update document, raising mongod's parse-stage errors."""
-    operations: list[tuple[str, str, Any]] = []
+    """Parse an update document and its array filters, raising mongod's parse errors."""
+    filters, filter_names = _compile_array_filters(array_filters)
+    operations: list[_Operation] = []
+    used: set[str] = set()
     for operator, fields in update.items():
-        if operator not in SUPPORTED_UPDATE_OPERATORS:
-            raise WriteFailure(
+        if operator not in UPDATE_OPERATORS:
+            _fail(
                 FAILED_TO_PARSE,
                 f"Unknown modifier: {operator}. Expected a valid update modifier or "
                 "pipeline-style update specified as an array",
             )
         if not isinstance(fields, Mapping):
-            raise WriteFailure(
+            _fail(
                 FAILED_TO_PARSE,
                 f"Modifiers operate on fields but we found type {bson_type_name(fields)} "
                 f"instead. For example: {{$mod: {{<field>: ...}}}} not "
                 f"{element_repr(operator, fields)}",
             )
-        for path, value in fields.items():
-            _check_path(path)
-            # Operator-specific parse-time validation.
-            if operator == "$inc" and not _is_number(value):
-                raise WriteFailure(
-                    TYPE_MISMATCH,
-                    f"Cannot increment with non-numeric argument: {element_repr(path, value)}",
+        for path, argument in fields.items():
+            operation = _parse_operation(operator, path, path.split("."), argument)
+            parts = _check_path(path, filters, used)
+            operation.parts = parts
+            _check_conflict(operation, operations)
+            operations.append(operation)
+    for name in filter_names:
+        if name not in used:
+            _fail(
+                FAILED_TO_PARSE,
+                f"The array filter for identifier '{name}' was not used in the update "
+                f"{mongo_repr(dict(update))}",
+            )
+    return CompiledUpdate(operations, filters)
+
+
+def _compile_array_filters(
+    array_filters: list[Mapping[str, Any]] | None,
+) -> tuple[dict[str, Callable[[Any], bool]], list[str]]:
+    filters: dict[str, Callable[[Any], bool]] = {}
+    names: list[str] = []
+    for spec in array_filters or []:
+        identifier: str | None = None
+        for key in spec:
+            top = key.split(".", 1)[0]
+            if top.startswith("$"):
+                continue
+            if identifier is None:
+                identifier = top
+            elif identifier != top:
+                _fail(
+                    FAILED_TO_PARSE,
+                    "Error parsing array filter :: caused by :: Expected a single top-level "
+                    f"field name, found '{identifier}' and '{top}'",
                 )
-            if operator == "$mul" and not _is_number(value):
-                raise WriteFailure(
-                    TYPE_MISMATCH,
-                    f"Cannot multiply with non-numeric argument: {element_repr(path, value)}",
-                )
-            if operator == "$bit":
-                _validate_bit_spec(path, value)
-            if operator == "$currentDate":
-                _validate_currentdate_spec(path, value)
-            if operator == "$push":
-                _validate_push_spec(path, value)
-            if operator == "$addToSet":
-                _validate_addtoset_spec(path, value)
-            if operator == "$pullAll" and not isinstance(value, list):
-                raise WriteFailure(
-                    BAD_VALUE,
-                    f"$pullAll requires an array argument but was given a "
-                    f"{bson_type_name(value)}",
-                )
-            operations.append((operator, path, value))
-    _check_conflicts([path for _, path, _ in operations])
-    return CompiledUpdate(operations, array_filters)
+        if identifier is None:
+            _fail(
+                FAILED_TO_PARSE,
+                "Cannot use an expression without a top-level field name in arrayFilters",
+            )
+        if not _IDENTIFIER_NAME.fullmatch(identifier):
+            _fail(
+                BAD_VALUE,
+                "Error parsing array filter :: caused by :: The top-level field name must "
+                f"be an alphanumeric string beginning with a lowercase letter, found "
+                f"'{identifier}'",
+            )
+        if identifier in filters:
+            _fail(
+                FAILED_TO_PARSE,
+                f"Found multiple array filters with the same top-level field name {identifier}",
+            )
+        try:
+            predicate = compile_filter(spec)
+        except OperationFailure as exc:
+            details = exc.details or {}
+            _fail(exc.code or BAD_VALUE, f"Error parsing array filter :: caused by :: {details.get('errmsg', exc)}")
+        filters[identifier] = _element_filter(identifier, predicate)
+        names.append(identifier)
+    return filters, names
 
 
-# ── parse-time validators ──────────────────────────────────────────────────────
+def _element_filter(identifier: str, predicate: Callable[[Mapping[str, Any]], bool]) -> Callable[[Any], bool]:
+    return lambda element: predicate({identifier: element})
 
 
-def _check_path(path: str) -> None:
+def _check_path(path: str, filters: Mapping[str, Any], used: set[str]) -> list[str]:
     parts = path.split(".")
     if any(part == "" for part in parts):
-        raise WriteFailure(
+        _fail(
             EMPTY_FIELD_NAME,
             f"The update path '{path}' contains an empty field name, which is not allowed.",
         )
-    # Positional operators are accepted; they are resolved at apply() time.
+    if parts.count("$") > 1:
+        _fail(BAD_VALUE, f"Too many positional (i.e. '$') elements found in path '{path}'")
+    for part in parts:
+        token = _token(part)
+        if token is not None and token[0] == "filter":
+            identifier = token[1] or ""
+            if identifier not in filters:
+                _fail(BAD_VALUE, f"No array filter found for identifier '{identifier}' in path '{path}'")
+            used.add(identifier)
+    return parts
 
 
-def _check_conflicts(paths: list[str]) -> None:
-    # Strip positional markers so "a.$.b" and "a.0.b" can still be detected as
-    # conflicts against each other (use the raw path, not the resolved one).
-    seen: list[str] = []
-    for path in paths:
-        for other in seen:
-            if path == other or other.startswith(path + "."):
-                at = path
-            elif path.startswith(other + "."):
-                at = other
-            else:
-                continue
-            raise WriteFailure(
+def _op_paths(op: _Operation) -> list[tuple[str, list[str]]]:
+    paths = [(op.path, op.parts)]
+    if op.destination is not None:
+        paths.append((".".join(op.destination), op.destination))
+    return paths
+
+
+def _check_conflict(op: _Operation, earlier: list[_Operation]) -> None:
+    for path, parts in _op_paths(op):
+        for other in earlier:
+            for _, other_parts in _op_paths(other):
+                conflict_at = _conflict(parts, other_parts)
+                if conflict_at is not None:
+                    _fail(
+                        CONFLICTING_UPDATE_OPERATORS,
+                        f"Updating the path '{path}' would create a conflict at '{conflict_at}'",
+                    )
+    if op.destination is not None:
+        conflict_at = _conflict(op.destination, op.parts)
+        if conflict_at is not None:
+            _fail(
                 CONFLICTING_UPDATE_OPERATORS,
-                f"Updating the path '{path}' would create a conflict at '{at}'",
-            )
-        seen.append(path)
-
-
-def _validate_bit_spec(path: str, value: Any) -> None:
-    if not isinstance(value, Mapping):
-        raise WriteFailure(
-            BAD_VALUE,
-            f"$bit needs a document of the form {{and: Int, or: Int, xor: Int}} but was "
-            f"given: {element_repr(path, value)}",
-        )
-    for op in value:
-        if op not in ("and", "or", "xor"):
-            raise WriteFailure(
-                BAD_VALUE,
-                f"$bit only supports 'and', 'or', and 'xor', not '{op}'",
-            )
-    if not value:
-        raise WriteFailure(BAD_VALUE, "$bit requires 'and', 'or', or 'xor'")
-
-
-def _validate_currentdate_spec(path: str, value: Any) -> None:
-    if isinstance(value, bool):
-        return  # bare true → type "date"
-    if isinstance(value, Mapping):
-        t = value.get("$type")
-        if t not in ("date", "timestamp"):
-            raise WriteFailure(
-                BAD_VALUE,
-                "$currentDate requires 'date' or 'timestamp' as type",
-            )
-        return
-    raise WriteFailure(
-        BAD_VALUE,
-        f"The 'type' argument to $currentDate must be a string value of 'timestamp' "
-        f"or 'date': {element_repr(path, value)}",
-    )
-
-
-def _validate_push_spec(path: str, value: Any) -> None:
-    if not isinstance(value, Mapping):
-        return  # bare value – fine
-    if "$each" not in value:
-        return  # doc without $each – treated as plain value
-    each = value["$each"]
-    if not isinstance(each, list):
-        raise WriteFailure(
-            BAD_VALUE,
-            f"The argument to $each in $push must be an array but it was of type "
-            f"{bson_type_name(each)}",
-        )
-    if "$sort" in value and "$slice" not in value:
-        # mongod accepts $sort without $slice, though it is unusual
-        pass
-    if "$position" in value:
-        pos = value["$position"]
-        if not isinstance(pos, int) or isinstance(pos, bool):
-            raise WriteFailure(
-                BAD_VALUE,
-                f"The value for $position must be an integer value, not of type "
-                f"{bson_type_name(pos)}",
+                f"Updating the path '{'.'.join(op.destination)}' would create a conflict at '{conflict_at}'",
             )
 
 
-def _validate_addtoset_spec(path: str, value: Any) -> None:
-    if isinstance(value, Mapping) and "$each" in value:
-        each = value["$each"]
-        if not isinstance(each, list):
-            raise WriteFailure(
-                BAD_VALUE,
-                f"The argument to $each in $addToSet must be an array but it was of type "
-                f"{bson_type_name(each)}",
-            )
+def _is_array_update(part: str) -> bool:
+    token = _token(part)
+    return token is not None and token[0] in ("all", "filter")
 
 
-# ══════════════════════════════════════════════════════════════════════ positional
+def _conflict(a: list[str], b: list[str]) -> str | None:
+    """mongod's update-tree conflict rule.
 
-
-def _resolve_positional_path(
-    path: str,
-    doc: Document,
-    array_filters: list[Mapping[str, Any]],
-) -> list[str]:
-    """Expand positional operators in *path* against *doc* and return concrete path parts.
-
-    ``$``        → the index of the first matched array element (requires the matched
-                   index to have been stored in *doc*; we fall back to index 0 when the
-                   match position is unknown at apply time, which is consistent with
-                   how mongod behaves for ``update_one``).
-    ``$[]``      → ALL indices: returns a list with one entry per element.
-    ``$[<id>]``  → indices where the ``array_filters`` predicate for *<id>* matches.
-
-    Because ``$[]`` and ``$[<id>]`` can expand a single path into *many* paths, the
-    return type is a list of concrete path-part lists.  When no expansion is needed we
-    return the single concrete path.
-
-    For simplicity the caller receives a *flat* list; it is the responsibility of the
-    dispatch functions that accept positional paths to handle the multi-path case by
-    calling ``_apply_to_all_matching`` instead of the single-path helpers.
+    Two paths conflict when one is a prefix of the other, or when at the first component
+    where they differ exactly one of them is an array update (``$[]`` or ``$[id]``); a
+    field name or ``$`` next to an array update conflicts. ``$`` next to a field name, or
+    two different array updates, do not.
     """
-    parts = path.split(".")
-    # Fast path: no positional markers.
-    if not any(_POSITIONAL.match(p) for p in parts):
-        return parts
-    return _expand_positional(parts, doc, array_filters)
-
-
-def _expand_positional(
-    parts: list[str],
-    doc: Document,
-    array_filters: list[Mapping[str, Any]],
-) -> list[str]:
-    """Walk *parts* and replace positional markers with concrete indices.
-
-    Returns the first fully-concrete path found (depth-first).  For ``$[]`` and
-    ``$[<id>]`` this applies the update to every matching index by returning a sentinel
-    that the dispatch layer handles via iteration.
-    """
-    # We build the result incrementally, tracking where we are in the document.
-    return _resolve_parts(parts, doc, array_filters, [])
-
-
-def _resolve_parts(
-    remaining: list[str],
-    context: Any,
-    array_filters: list[Mapping[str, Any]],
-    prefix: list[str],
-) -> list[str]:
-    """Recursively resolve *remaining* path components against *context*."""
-    if not remaining:
-        return prefix
-    head = remaining[0]
-    rest = remaining[1:]
-
-    if not _POSITIONAL.match(head):
-        # Plain component: advance into the container.
-        new_context: Any
-        if isinstance(context, dict):
-            new_context = context.get(head)
-        elif isinstance(context, list) and head.isdigit():
-            idx = int(head)
-            new_context = context[idx] if idx < len(context) else None
-        else:
-            new_context = None
-        return _resolve_parts(rest, new_context, array_filters, prefix + [head])
-
-    # Positional component.
-    marker = head[1:]  # strip "$"
-
-    if head == "$":
-        # First-matched positional: we don't store the match index during find, so we
-        # apply to index 0 as a safe default.  Real full implementation would thread
-        # the matched index through from the query predicate.
-        if isinstance(context, list) and context:
-            return _resolve_parts(rest, context[0], array_filters, prefix + ["0"])
-        return prefix + ["0"] + rest
-
-    if head == "$[]":
-        # Apply to all elements – return the first concrete path; the apply loop
-        # handles the rest via _all_positional.
-        if isinstance(context, list):
-            return _resolve_parts(rest, context[0] if context else None, array_filters, prefix + ["0"])
-        return prefix + ["0"] + rest
-
-    # $[<identifier>] – find matching elements.
-    identifier = marker[1:-1]  # strip "[" and "]"
-    matched_filter = _find_array_filter(identifier, array_filters)
-    if isinstance(context, list) and context:
-        return _resolve_parts(rest, context[0], array_filters, prefix + ["0"])
-    return prefix + ["0"] + rest
-
-
-def _find_array_filter(
-    identifier: str, array_filters: list[Mapping[str, Any]]
-) -> Mapping[str, Any] | None:
-    for af in array_filters:
-        for key in af:
-            top = key.split(".")[0]
-            if top == identifier:
-                return af
+    common = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        common += 1
+    if common == min(len(a), len(b)):
+        return ".".join(a if len(a) <= len(b) else b)
+    x, y = a[common], b[common]
+    if _is_array_update(x) != _is_array_update(y):
+        return ".".join(a[:common])
     return None
 
 
-# ══════════════════════════════════════════════════════════════════════ applicators
+# --------------------------------------------------------------------------- argument parsing
 
 
-# ── helpers shared by multiple operators ──────────────────────────────────────
+def _parse_operation(operator: str, path: str, parts: list[str], argument: Any) -> _Operation:
+    if operator in ("$inc", "$mul") and not _is_number(argument):
+        verb = "increment" if operator == "$inc" else "multiply"
+        _fail(TYPE_MISMATCH, f"Cannot {verb} with non-numeric argument: {element_repr(path, argument)}")
+    if operator == "$currentDate":
+        argument = _parse_current_date(argument)
+    elif operator == "$bit":
+        argument = _parse_bit(path, argument)
+    elif operator == "$pop":
+        if not _is_number(argument):
+            _fail(FAILED_TO_PARSE, f"Expected a number in: {path}: {mongo_repr(argument)}")
+        if numbers.numeric_value(argument) not in (1, -1):
+            _fail(FAILED_TO_PARSE, f"$pop expects 1 or -1, found: {mongo_repr(argument)}")
+        argument = int(numbers.numeric_value(argument))
+    elif operator == "$pullAll":
+        if not isinstance(argument, list):
+            _fail(BAD_VALUE, f"$pullAll requires an array argument but was given a {bson_type_name(argument)}")
+    elif operator == "$push":
+        argument = _parse_push(argument)
+    elif operator == "$addToSet":
+        argument = _parse_add_to_set(argument)
+    elif operator == "$pull":
+        argument = _parse_pull(argument)
+    elif operator == "$rename":
+        return _parse_rename(path, parts, argument)
+    return _Operation(operator, path, parts, argument)
+
+
+def _parse_current_date(argument: Any) -> str:
+    if isinstance(argument, bool):
+        return "date"
+    if isinstance(argument, Mapping):
+        for key, value in argument.items():
+            if key != "$type":
+                _fail(
+                    BAD_VALUE,
+                    "The only valid field of the option is '$type': {$currentDate: {field : "
+                    "{$type: 'date/timestamp'}}}",
+                )
+            if value not in ("date", "timestamp"):
+                _fail(
+                    BAD_VALUE,
+                    "The '$type' string field is required to be 'date' or 'timestamp': "
+                    "{$currentDate: {field : {$type: 'date'}}}",
+                )
+            return str(value)
+        _fail(
+            BAD_VALUE,
+            "The '$type' string field is required to be 'date' or 'timestamp': "
+            "{$currentDate: {field : {$type: 'date'}}}",
+        )
+    _fail(
+        BAD_VALUE,
+        f"{bson_type_name(argument)} is not valid type for $currentDate. Please use a boolean "
+        "('true') or a $type expression ({$type: 'timestamp/date'}).",
+    )
+
+
+def _is_integer(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _parse_bit(path: str, argument: Any) -> list[tuple[str, int]]:
+    if not isinstance(argument, Mapping):
+        _fail(
+            BAD_VALUE,
+            f"The $bit modifier is not compatible with a {bson_type_name(argument)}. You must "
+            f"pass in an embedded document: {{$bit: {{field: {{and/or/xor: #}}}}",
+        )
+    if not argument:
+        _fail(
+            BAD_VALUE,
+            "You must pass in at least one bitwise operation. The format is: {$bit: {field: "
+            "{and/or/xor: #}}",
+        )
+    out: list[tuple[str, int]] = []
+    for name, value in argument.items():
+        if name not in ("and", "or", "xor"):
+            _fail(
+                BAD_VALUE,
+                f"The $bit modifier only supports 'and', 'or', and 'xor', not '{name}' which "
+                f"is an unknown operator: {{{name}: {mongo_repr(value)}}}",
+            )
+        if not _is_integer(value):
+            _fail(
+                BAD_VALUE,
+                "The $bit modifier field must be an Integer(32/64 bit); a "
+                f"'{bson_type_name(value)}' is not supported here: {{{name}: {mongo_repr(value)}}}",
+            )
+        out.append((name, value))
+    return out
+
+
+def _integer_option(name: str, value: Any, message: str) -> int:
+    if not _is_number(value) or numbers.as_exact_int64(value) is None:
+        _fail(BAD_VALUE, message.format(type=bson_type_name(value)))
+    exact = numbers.as_exact_int64(value)
+    assert exact is not None
+    return exact
+
+
+def _parse_push(argument: Any) -> _Push:
+    if not (isinstance(argument, Mapping) and "$each" in argument):
+        return _Push(each=[argument])
+    each = argument["$each"]
+    if not isinstance(each, list):
+        _fail(
+            BAD_VALUE,
+            f"The argument to $each in $push must be an array but it was of type: "
+            f"{bson_type_name(each)}",
+        )
+    push = _Push(each=list(each))
+    for key, value in argument.items():
+        if key == "$each":
+            continue
+        if key == "$slice":
+            push.slice = _integer_option(
+                key, value, "The value for $slice must be an integer value but was given type: {type}"
+            )
+        elif key == "$position":
+            push.position = _integer_option(
+                key, value, "The value for $position must be an integer value, not of type: {type}"
+            )
+        elif key == "$sort":
+            push.sort = _parse_push_sort(value)
+        else:
+            _fail(BAD_VALUE, f"Unrecognized clause in $push: {key}")
+    return push
+
+
+def _parse_push_sort(value: Any) -> Any:
+    if _is_number(value):
+        if numbers.numeric_value(value) not in (1, -1):
+            _fail(
+                BAD_VALUE,
+                "The $sort element value must be either 1 or -1",
+            )
+        return int(numbers.numeric_value(value))
+    if not isinstance(value, Mapping):
+        _fail(
+            BAD_VALUE,
+            "The $sort is invalid: use 1/-1 to sort the whole element, or {field:1/-1} to "
+            "sort embedded fields",
+        )
+    if not value:
+        _fail(BAD_VALUE, "The $sort pattern is empty when it should be a set of fields.")
+    spec: list[tuple[str, int]] = []
+    for field, direction in value.items():
+        if not field or field.startswith("$") or ".." in field or field.endswith("."):
+            _fail(BAD_VALUE, "The $sort field is a dotted field but has an empty part: " + field)
+        if not _is_number(direction) or numbers.numeric_value(direction) not in (1, -1):
+            _fail(BAD_VALUE, "The $sort element value must be either 1 or -1")
+        spec.append((field, int(numbers.numeric_value(direction))))
+    return spec
+
+
+def _parse_add_to_set(argument: Any) -> list[Any]:
+    if isinstance(argument, Mapping) and argument and next(iter(argument)) == "$each":
+        each = argument["$each"]
+        if not isinstance(each, list):
+            _fail(
+                TYPE_MISMATCH,
+                f"The argument to $each in $addToSet must be an array but it was of type "
+                f"{bson_type_name(each)}",
+            )
+        if len(argument) > 1:
+            _fail(
+                BAD_VALUE,
+                f"Found unexpected fields after $each in $addToSet: {mongo_repr(dict(argument))}",
+            )
+        return list(each)
+    return [argument]
+
+
+def _parse_pull(argument: Any) -> Callable[[Any], bool]:
+    compiler = _Compiler({})
+    if isinstance(argument, Mapping) and not _is_operator_document(argument):
+        try:
+            predicate = compiler.document(argument)
+        except OperationFailure as exc:
+            _fail(exc.code or BAD_VALUE, str((exc.details or {}).get("errmsg", exc)))
+        return lambda element: isinstance(element, Mapping) and predicate(element)
+    try:
+        test = compiler.condition(argument)
+    except OperationFailure as exc:
+        _fail(exc.code or BAD_VALUE, str((exc.details or {}).get("errmsg", exc)))
+    return lambda element: test([_IndexedArray(element) if type(element) is list else element])
+
+
+def _parse_rename(path: str, parts: list[str], argument: Any) -> _Operation:
+    if not isinstance(argument, str):
+        _fail(BAD_VALUE, f"The 'to' field for $rename must be a string: {path}: {mongo_repr(argument)}")
+    if any(_token(p) is not None for p in parts):
+        _fail(BAD_VALUE, f"The source field for $rename may not be dynamic: {path}")
+    destination = argument.split(".")
+    if any(p == "" for p in destination):
+        _fail(EMPTY_FIELD_NAME, f"The update path '{argument}' contains an empty field name, which is not allowed.")
+    if any(_token(p) is not None for p in destination):
+        _fail(BAD_VALUE, f"The destination field for $rename may not be dynamic: {argument}")
+    if path == argument:
+        _fail(BAD_VALUE, f"The source and target field for $rename must differ: {path}: {mongo_repr(argument)}")
+    if argument.startswith(path + ".") or path.startswith(argument + "."):
+        _fail(
+            BAD_VALUE,
+            f"The source and target field for $rename must not be on the same path: "
+            f"{path}: {mongo_repr(argument)}",
+        )
+    return _Operation("$rename", path, parts, argument, destination)
+
+
+# --------------------------------------------------------------------------- navigation
+
+
+def _get(doc: Any, parts: list[str]) -> Any:
+    value = doc
+    for part in parts:
+        if isinstance(value, Mapping):
+            if part not in value:
+                return MISSING
+            value = value[part]
+        elif isinstance(value, list) and part.isdigit():
+            index = int(part)
+            if index >= len(value):
+                return MISSING
+            value = value[index]
+        else:
+            return MISSING
+    return value
 
 
 def _not_viable(field: str, name: str, value: Any) -> WriteFailure:
     return WriteFailure(
-        PATH_NOT_VIABLE,
-        f"Cannot create field '{field}' in element {element_repr(name, value)}",
+        PATH_NOT_VIABLE, f"Cannot create field '{field}' in element {element_repr(name, value)}"
     )
 
 
 def _parent_for_write(doc: Document, parts: list[str]) -> Any:
-    """Walk to the container of the last path component, creating dicts on the way."""
+    """Walk to the container of the last path component, creating documents on the way."""
     container: Any = doc
     for index, part in enumerate(parts[:-1]):
         following = parts[index + 1]
@@ -461,54 +649,6 @@ def _parent_for_write(doc: Document, parts: list[str]) -> Any:
     return container
 
 
-def _read_field(container: Any, key: str) -> tuple[Any, bool]:
-    """Return (value, present) for *key* inside *container*."""
-    if isinstance(container, dict):
-        if key in container:
-            return container[key], True
-        return None, False
-    if isinstance(container, list) and key.isdigit():
-        idx = int(key)
-        if idx < len(container):
-            return container[idx], True
-        return None, False
-    return None, False
-
-
-def _write_field(container: Any, key: str, value: Any) -> None:
-    if isinstance(container, dict):
-        container[key] = value
-    elif isinstance(container, list) and key.isdigit():
-        idx = int(key)
-        if idx >= len(container):
-            container.extend([None] * (idx + 1 - len(container)))
-        container[idx] = value
-
-
-def _require_array(container: Any, key: str, operator: str) -> list[Any]:
-    """Return the list at *key* inside *container*, or raise WriteFailure."""
-    value, present = _read_field(container, key)
-    if not present:
-        return _MISSING
-    if not isinstance(value, list):
-        raise WriteFailure(
-            TYPE_MISMATCH,
-            f"Cannot apply {operator} to a non-array field. Field named '{key}' has "
-            f"non-array type {bson_type_name(value)}",
-        )
-    return value
-
-
-_MISSING = object()  # sentinel returned by _require_array when field absent
-
-
-# ── $set ──────────────────────────────────────────────────────────────────────
-
-
-def _apply_set(doc: Document, parts: list[str], value: Any, is_insert: bool) -> None:
-    _set_path(doc, parts, copy_value(value))
-
-
 def _set_path(doc: Document, parts: list[str], value: Any) -> None:
     container = _parent_for_write(doc, parts)
     last = parts[-1]
@@ -519,13 +659,6 @@ def _set_path(doc: Document, parts: list[str], value: Any) -> None:
     if position >= len(container):
         container.extend([None] * (position + 1 - len(container)))
     container[position] = value
-
-
-# ── $unset ────────────────────────────────────────────────────────────────────
-
-
-def _apply_unset(doc: Document, parts: list[str], value: Any, is_insert: bool) -> None:
-    _unset_path(doc, parts)
 
 
 def _unset_path(doc: Document, parts: list[str]) -> None:
@@ -544,493 +677,363 @@ def _unset_path(doc: Document, parts: list[str]) -> None:
         container[int(last)] = None
 
 
-# ── $setOnInsert ──────────────────────────────────────────────────────────────
+def _current(doc: Document, parts: list[str]) -> Any:
+    """The value at ``parts`` (creating no documents), or MISSING."""
+    return _get(doc, parts)
 
 
-def _apply_set_on_insert(doc: Document, parts: list[str], value: Any, is_insert: bool) -> None:
-    if is_insert:
-        _set_path(doc, parts, copy_value(value))
+def _id_repr(doc: Document) -> str:
+    if "_id" not in doc:
+        return "{no id}"  # an upsert document before its _id is assigned
+    return element_repr("_id", doc["_id"])
 
 
-# ── $inc ──────────────────────────────────────────────────────────────────────
+# --------------------------------------------------------------------------- field operators
 
 
-def _apply_inc(doc: Document, parts: list[str], amount: Any, is_insert: bool) -> None:
-    _inc_path(doc, parts, amount)
+def _apply_set(doc: Document, parts: list[str], value: Any) -> None:
+    _set_path(doc, parts, copy_value(value))
 
 
-def _inc_path(doc: Document, parts: list[str], amount: Any) -> None:
-    container = _parent_for_write(doc, parts)
-    last = parts[-1]
-    current, present = _read_field(container, last)
-    if not present:
-        _write_field(container, last, copy_value(amount))
-        return
-    if not _is_number(current):
-        raise WriteFailure(
-            TYPE_MISMATCH,
-            "Cannot apply $inc to a value of non-numeric type. "
-            f"{element_repr('_id', doc.get('_id'))} has the field '{last}' of non-numeric "
-            f"type {bson_type_name(current)}",
-        )
-    try:
-        result = numbers.add(current, amount)
-    except numbers.NumericOverflow:
-        raise WriteFailure(
-            BAD_VALUE,
-            f"Failed to apply $inc operations to current value ({typed_number_repr(current)}) "
-            f"for document {element_repr('_id', doc.get('_id'))}",
-        ) from None
-    _write_field(container, last, result)
-
-
-# ── $mul ──────────────────────────────────────────────────────────────────────
-
-
-def _apply_mul(doc: Document, parts: list[str], factor: Any, is_insert: bool) -> None:
-    container = _parent_for_write(doc, parts)
-    last = parts[-1]
-    current, present = _read_field(container, last)
-    if not present:
-        # mongod sets missing fields to 0 (preserving the operand's numeric type).
-        zero = numbers.make(0, numbers.kind(factor))
-        _write_field(container, last, zero)
-        return
-    if not _is_number(current):
-        raise WriteFailure(
-            TYPE_MISMATCH,
-            "Cannot apply $mul to a value of non-numeric type. "
-            f"{element_repr('_id', doc.get('_id'))} has the field '{last}' of non-numeric "
-            f"type {bson_type_name(current)}",
-        )
-    try:
-        result = numbers.multiply(current, factor)
-    except numbers.NumericOverflow:
-        raise WriteFailure(
-            BAD_VALUE,
-            f"Failed to apply $mul operations to current value ({typed_number_repr(current)}) "
-            f"for document {element_repr('_id', doc.get('_id'))}",
-        ) from None
-    _write_field(container, last, result)
-
-
-# ── $min / $max ───────────────────────────────────────────────────────────────
-
-
-def _apply_min(doc: Document, parts: list[str], value: Any, is_insert: bool) -> None:
-    _minmax_path(doc, parts, value, want_min=True)
-
-
-def _apply_max(doc: Document, parts: list[str], value: Any, is_insert: bool) -> None:
-    _minmax_path(doc, parts, value, want_min=False)
-
-
-def _minmax_path(doc: Document, parts: list[str], value: Any, want_min: bool) -> None:
-    container = _parent_for_write(doc, parts)
-    last = parts[-1]
-    current, present = _read_field(container, last)
-    if not present:
-        _write_field(container, last, copy_value(value))
-        return
-    cmp = compare(value, current)
-    # $min updates when new value < current; $max when new value > current.
-    should_update = (cmp < 0) if want_min else (cmp > 0)
-    if should_update:
-        _write_field(container, last, copy_value(value))
-
-
-# ── $rename ───────────────────────────────────────────────────────────────────
-
-
-def _apply_rename(doc: Document, parts: list[str], new_name: Any, is_insert: bool) -> None:
-    if not isinstance(new_name, str):
-        raise WriteFailure(
-            BAD_VALUE,
-            "The 'to' field for $rename must be a string: "
-            f"{element_repr('.'.join(parts), new_name)}",
-        )
-    # Read the current value (if any).
-    current, present = _get_nested(doc, parts)
-    # Remove the source field.
+def _apply_unset(doc: Document, parts: list[str], value: Any) -> None:
     _unset_path(doc, parts)
-    # Set at the destination only if the source existed.
-    if present:
-        dest_parts = new_name.split(".")
-        _check_rename_dest(dest_parts, doc)
-        _set_path(doc, dest_parts, copy_value(current))
 
 
-def _check_rename_dest(parts: list[str], doc: Document) -> None:
-    if any(p == "" for p in parts):
-        raise WriteFailure(
-            EMPTY_FIELD_NAME,
-            "The destination field for $rename contains an empty field name.",
-        )
-
-
-# ── $currentDate ──────────────────────────────────────────────────────────────
-
-
-def _apply_currentdate(doc: Document, parts: list[str], spec: Any, is_insert: bool) -> None:
-    from jumonji.timestamp import Timestamp
-    import time as _time
-
-    want_timestamp = False
-    if isinstance(spec, Mapping):
-        want_timestamp = spec.get("$type") == "timestamp"
-    # bare True → date
-
-    now_utc = datetime.datetime.now(_UTC).replace(tzinfo=None)
-    # Round to millisecond precision (same as encode_datetime).
-    now_utc = now_utc.replace(microsecond=now_utc.microsecond // 1000 * 1000)
-
-    if want_timestamp:
-        seconds = int(_time.time())
-        value: Any = Timestamp(seconds, 1)
-    else:
-        value = now_utc
-
-    _set_path(doc, parts, value)
-
-
-# ── $bit ──────────────────────────────────────────────────────────────────────
-
-
-def _apply_bit(doc: Document, parts: list[str], spec: Any, is_insert: bool) -> None:
-    container = _parent_for_write(doc, parts)
-    last = parts[-1]
-    current, present = _read_field(container, last)
-
-    if not present:
-        current = 0  # mongod treats missing as 0
-    elif not isinstance(current, int) or isinstance(current, bool):
-        raise WriteFailure(
-            TYPE_MISMATCH,
-            f"Cannot apply $bit to a value of non-integral type. "
-            f"Value is of type {bson_type_name(current)}",
-        )
-
-    result = int(current)
-    for op, operand in spec.items():
-        if not isinstance(operand, int) or isinstance(operand, bool):
-            raise WriteFailure(
-                BAD_VALUE,
-                f"$bit requires an integer operand, not {bson_type_name(operand)}",
-            )
-        op_val = int(operand)
-        if op == "and":
-            result &= op_val
-        elif op == "or":
-            result |= op_val
-        elif op == "xor":
-            result ^= op_val
-
-    _write_field(container, last, result)
-
-
-# ── $push ─────────────────────────────────────────────────────────────────────
-
-
-def _apply_push(doc: Document, parts: list[str], value: Any, is_insert: bool) -> None:
-    container = _parent_for_write(doc, parts)
-    last = parts[-1]
-    arr, present = _read_field(container, last)
-
-    if not present:
-        arr = []
-        _write_field(container, last, arr)
-    elif not isinstance(arr, list):
-        raise WriteFailure(
-            TYPE_MISMATCH,
-            f"Cannot apply $push to a non-array field. Field named '{last}' has "
-            f"non-array type {bson_type_name(arr)}",
-        )
-
-    # $each modifier.
-    if isinstance(value, Mapping) and "$each" in value:
-        items = [copy_value(encode_value(v)) for v in value["$each"]]
-        position = value.get("$position")
-        slice_val = value.get("$slice")
-        sort_spec = value.get("$sort")
-
-        # Insert at position.
-        if position is not None:
-            pos = int(position)
-            if pos < 0:
-                # MongoDB: -1 inserts before the last element, -2 before second-to-last.
-                # Formula: insert_index = max(0, len(arr) + pos)
-                # e.g. arr=["a","b"] (len=2), pos=-1 → index 1 → ["a","z","b"]
-                pos = max(0, len(arr) + pos)
-            arr[pos:pos] = items
-        else:
-            arr.extend(items)
-
-        # Sort before slice.
-        if sort_spec is not None:
-            _sort_push_array(arr, sort_spec)
-
-        # Apply slice.
-        if slice_val is not None:
-            sl = int(slice_val)
-            if sl == 0:
-                del arr[:]
-            elif sl > 0:
-                del arr[sl:]
+def _arithmetic(name: str, combine: Callable[[Any, Any], Any]) -> Callable[[Document, list[str], Any], None]:
+    def apply(doc: Document, parts: list[str], amount: Any) -> None:
+        _parent_for_write(doc, parts)
+        current = _current(doc, parts)
+        if current is MISSING:
+            if name == "$mul":
+                # mongod multiplies a zero of the multiplier's type, so the sign and NaN
+                # carry through: 0 * -2.5 is -0.0 and 0 * NaN is NaN.
+                _set_path(doc, parts, numbers.multiply(numbers.make(0, numbers.kind(amount)), amount))
             else:
-                del arr[:len(arr) + sl]
+                _set_path(doc, parts, amount)
+            return
+        if not _is_number(current):
+            _fail(
+                TYPE_MISMATCH,
+                f"Cannot apply {name} to a value of non-numeric type. {_id_repr(doc)} has the "
+                f"field '{parts[-1]}' of non-numeric type {bson_type_name(current)}",
+            )
+        try:
+            result = combine(current, amount)
+        except numbers.NumericOverflow:
+            _fail(
+                BAD_VALUE,
+                f"Failed to apply {name} operations to current value "
+                f"({typed_number_repr(current)}) for document {_id_repr(doc)}",
+            )
+        _set_path(doc, parts, result)
+
+    return apply
+
+
+def _extreme(want: Callable[[int], bool]) -> Callable[[Document, list[str], Any], None]:
+    def apply(doc: Document, parts: list[str], value: Any) -> None:
+        _parent_for_write(doc, parts)
+        current = _current(doc, parts)
+        if current is MISSING or want(compare(value, current)):
+            _set_path(doc, parts, copy_value(value))
+
+    return apply
+
+
+def _apply_current_date(doc: Document, parts: list[str], kind: str) -> None:
+    if kind == "timestamp":
+        _set_path(doc, parts, next_timestamp())
+        return
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    _set_path(doc, parts, now.replace(microsecond=now.microsecond // 1000 * 1000))
+
+
+def _apply_bit(doc: Document, parts: list[str], operations: list[tuple[str, int]]) -> None:
+    _parent_for_write(doc, parts)
+    current = _current(doc, parts)
+    if current is MISSING:
+        current = 0
+    elif not _is_integer(current):
+        _fail(
+            BAD_VALUE,
+            f"Cannot apply $bit to a value of non-integral type.{_id_repr(doc)[1:-1]} has the "
+            f"field {parts[-1]} of non-integer type {bson_type_name(current)}",
+        )
+    result_kind = numbers.kind(current)
+    value = int(current)
+    for name, operand in operations:
+        if numbers.kind(operand) == "long":
+            result_kind = "long"
+        if name == "and":
+            value &= int(operand)
+        elif name == "or":
+            value |= int(operand)
+        else:
+            value ^= int(operand)
+    if result_kind == "long":
+        # Interpret the result as a signed 64-bit integer.
+        value = (value + 2**63) % 2**64 - 2**63
+        _set_path(doc, parts, Int64(value))
     else:
-        arr.append(copy_value(encode_value(value)))
+        value = (value + 2**31) % 2**32 - 2**31
+        _set_path(doc, parts, value)
 
 
-def _sort_push_array(arr: list[Any], sort_spec: Any) -> None:
-    """Sort *arr* in-place according to *sort_spec* (1/-1 or a document)."""
-    if sort_spec == 1:
-        arr.sort(key=lambda v: _sort_key_scalar(v))
-    elif sort_spec == -1:
-        arr.sort(key=lambda v: _sort_key_scalar(v), reverse=True)
-    elif isinstance(sort_spec, Mapping):
-        # Multi-key document sort.
-        fields = list(sort_spec.items())
+def _apply_rename(doc: Document, op: _Operation) -> None:
+    source = _rename_source(doc, op.parts, op.path)
+    if source is MISSING:
+        return
+    assert op.destination is not None
+    _rename_destination_check(doc, op.destination)
+    _unset_path(doc, op.parts)
+    _set_path(doc, op.destination, source)
 
-        def doc_sort_key(item: Any) -> tuple[Any, ...]:
-            if not isinstance(item, dict):
-                return tuple()
-            return tuple(
-                (_bson_sort_key(item.get(f)),) if d == 1
-                else (_negate_sort_key(_bson_sort_key(item.get(f))),)
-                for f, d in fields
+
+def _rename_source(doc: Document, parts: list[str], path: str) -> Any:
+    value: Any = doc
+    for index, part in enumerate(parts):
+        if isinstance(value, list):
+            previous = parts[index - 1]
+            _fail(
+                PATH_NOT_VIABLE,
+                f"cannot use the part ({previous} of {path}) to traverse the element "
+                f"({element_repr(previous, value)})",
+            )
+        if not isinstance(value, Mapping) or part not in value:
+            return MISSING
+        value = value[part]
+    return value
+
+
+def _rename_destination_check(doc: Document, parts: list[str]) -> None:
+    value: Any = doc
+    for index, part in enumerate(parts[:-1]):
+        if not isinstance(value, Mapping) or part not in value:
+            return
+        value = value[part]
+        if isinstance(value, list):
+            _fail(
+                BAD_VALUE,
+                f"The destination field cannot be an array element, '{'.'.join(parts)}' in "
+                f"doc with {_id_repr(doc)[1:-1]} has an array field called '{part}'",
             )
 
-        arr.sort(key=doc_sort_key)
+
+# --------------------------------------------------------------------------- array operators
 
 
-def _bson_sort_key(value: Any) -> Any:
-    """A Python-comparable key following BSON ordering for $sort within $push."""
-    from jumonji._compare import type_rank, RANK_NUMBER, numeric_value
-    rank = type_rank(value) if value is not None else 2  # null rank
-    if rank == RANK_NUMBER:
-        return (rank, float(numeric_value(value)))
-    return (rank, str(value) if isinstance(value, str) else 0)
+def _traverse_existing(doc: Document, parts: list[str]) -> Any:
+    """Walk an existing path for operators that never create fields ($pull, $pop, ...).
+
+    A missing field ends the walk (MISSING). A scalar, or an array reached with a
+    non-numeric component, raises mongod's PathNotViable error.
+    """
+    value: Any = doc
+    for index, part in enumerate(parts):
+        if isinstance(value, Mapping):
+            if part not in value:
+                return MISSING
+            value = value[part]
+            continue
+        if isinstance(value, list) and part.isdigit():
+            position = int(part)
+            if position >= len(value):
+                return MISSING
+            value = value[position]
+            continue
+        previous = parts[index - 1] if index else ""
+        _fail(
+            PATH_NOT_VIABLE,
+            f"Cannot use the part ({part}) of ({'.'.join(parts)}) to traverse the element "
+            f"({element_repr(previous, value)})",
+        )
+    return value
 
 
-def _sort_key_scalar(value: Any) -> Any:
-    return _bson_sort_key(value)
+def _array_for_write(doc: Document, parts: list[str], create: bool = True) -> list[Any] | None:
+    """The array at ``parts``; None when missing. Raises if the value is not an array."""
+    current = _current(doc, parts) if create else _traverse_existing(doc, parts)
+    if current is MISSING:
+        return None
+    if not isinstance(current, list):
+        return _NotArray(current)  # type: ignore[return-value]
+    return current
 
 
-class _NegKey:
-    """Wrapper that reverses comparison for descending sort of a single key."""
-    __slots__ = ("key",)
+class _NotArray:
+    __slots__ = ("value",)
 
-    def __init__(self, key: Any) -> None:
-        self.key = key
-
-    def __lt__(self, other: "_NegKey") -> bool:
-        return self.key > other.key  # type: ignore[operator]
-
-    def __eq__(self, other: object) -> bool:
-        if isinstance(other, _NegKey):
-            return self.key == other.key
-        return NotImplemented
+    def __init__(self, value: Any) -> None:
+        self.value = value
 
 
-def _negate_sort_key(key: Any) -> _NegKey:
-    return _NegKey(key)
-
-
-# ── $pop ──────────────────────────────────────────────────────────────────────
-
-
-def _apply_pop(doc: Document, parts: list[str], value: Any, is_insert: bool) -> None:
-    if value not in (1, -1):
-        raise WriteFailure(
+def _apply_push(doc: Document, parts: list[str], push: _Push) -> None:
+    _parent_for_write(doc, parts)
+    current = _array_for_write(doc, parts)
+    if isinstance(current, _NotArray):
+        _fail(
             BAD_VALUE,
-            f"$pop expects 1 or -1, got {element_repr('.'.join(parts), value)}",
+            f"The field '{'.'.join(parts)}' must be an array but is of type "
+            f"{bson_type_name(current.value)} in document {_id_repr(doc)}",
         )
-    container = _parent_for_write(doc, parts)
-    last = parts[-1]
-    arr, present = _read_field(container, last)
-    if not present:
-        return  # mongod silently ignores missing field
-    if not isinstance(arr, list):
-        raise WriteFailure(
-            TYPE_MISMATCH,
-            f"Cannot apply $pop to a non-array field. Field named '{last}' has "
-            f"non-array type {bson_type_name(arr)}",
-        )
-    if not arr:
-        return  # empty array: no-op
-    if value == 1:
-        arr.pop()
+    array = list(current or [])
+    values = [copy_value(v) for v in push.each]
+    if push.position is None:
+        array.extend(values)
     else:
-        arr.pop(0)
+        position = push.position
+        if position < 0:
+            position = max(0, len(array) + position)
+        position = min(position, len(array))
+        array[position:position] = values
+    if push.sort is not None:
+        array = _sort_array(array, push.sort)
+    if push.slice is not None:
+        if push.slice >= 0:
+            array = array[: push.slice]
+        else:
+            array = array[push.slice :]
+    _set_path(doc, parts, array)
 
 
-# ── $pull ─────────────────────────────────────────────────────────────────────
+def _sort_array(array: list[Any], spec: Any) -> list[Any]:
+    import functools
+
+    if isinstance(spec, int):
+        return sorted(array, key=functools.cmp_to_key(lambda a, b: compare(a, b) * spec))
+    from jumonji._query import sort_documents
+
+    wrapped = [(element if isinstance(element, dict) else {}) for element in array]
+    order = sort_documents([{"__i": i, "__v": w} for i, w in enumerate(wrapped)],
+                           [(f"__v.{field}", direction) for field, direction in spec])
+    return [array[item["__i"]] for item in order]
 
 
-def _apply_pull(doc: Document, parts: list[str], condition: Any, is_insert: bool) -> None:
-    # Lazy import to avoid circular dependency.
-    from jumonji._match import compile_filter
-    from jumonji._compare import values_equal
-
-    container = _parent_for_write(doc, parts)
-    last = parts[-1]
-    arr, present = _read_field(container, last)
-    if not present:
-        return
-    if not isinstance(arr, list):
-        raise WriteFailure(
-            TYPE_MISMATCH,
-            f"Cannot apply $pull to a non-array field. Field named '{last}' has "
-            f"non-array type {bson_type_name(arr)}",
-        )
-
-    # Build a predicate for elements to remove.
-    if isinstance(condition, Mapping) and any(
-        k.startswith("$") for k in condition
-    ):
-        # Operator condition: compile as a field-level query.
-        pred = compile_filter({"_v": condition})
-        keep = [v for v in arr if not pred({"_v": v})]
-    elif isinstance(condition, Mapping) and condition:
-        # Document condition: each element must match all key conditions.
-        pred = compile_filter(condition)
-        keep = []
-        for v in arr:
-            if isinstance(v, dict) and pred(v):
-                continue
-            keep.append(v)
-    else:
-        # Scalar equality (including None, using BSON compare).
-        keep = [v for v in arr if not values_equal(v, condition)]
-
-    arr[:] = keep
-
-
-# ── $pullAll ──────────────────────────────────────────────────────────────────
-
-
-def _apply_pullall(doc: Document, parts: list[str], values: Any, is_insert: bool) -> None:
-    if not isinstance(values, list):
-        raise WriteFailure(
+def _apply_add_to_set(doc: Document, parts: list[str], values: list[Any]) -> None:
+    _parent_for_write(doc, parts)
+    current = _array_for_write(doc, parts)
+    if isinstance(current, _NotArray):
+        _fail(
             BAD_VALUE,
-            f"$pullAll requires an array argument but was given a "
-            f"{bson_type_name(values)}",
+            f"Cannot apply $addToSet to non-array field. Field named '{parts[-1]}' has "
+            f"non-array type {bson_type_name(current.value)}",
         )
-    container = _parent_for_write(doc, parts)
-    last = parts[-1]
-    arr, present = _read_field(container, last)
-    if not present:
+    array = list(current or [])
+    for value in values:
+        if not any(values_equal(value, existing) for existing in array):
+            array.append(copy_value(value))
+    if current is None or len(array) != len(current):
+        _set_path(doc, parts, array)
+
+
+def _apply_pop(doc: Document, parts: list[str], direction: int) -> None:
+    current = _array_for_write(doc, parts, create=False)
+    if current is None:
         return
-    if not isinstance(arr, list):
-        raise WriteFailure(
+    if isinstance(current, _NotArray):
+        _fail(
             TYPE_MISMATCH,
-            f"Cannot apply $pullAll to a non-array field. Field named '{last}' has "
-            f"non-array type {bson_type_name(arr)}",
+            f"Path '{'.'.join(parts)}' contains an element of non-array type "
+            f"'{bson_type_name(current.value)}'",
         )
-    arr[:] = [v for v in arr if not any(values_equal(v, rv) for rv in values)]
+    if not current:
+        return
+    _set_path(doc, parts, current[1:] if direction == -1 else current[:-1])
 
 
-# ── $addToSet ─────────────────────────────────────────────────────────────────
+def _apply_pull(doc: Document, parts: list[str], matches: Callable[[Any], bool]) -> None:
+    current = _array_for_write(doc, parts, create=False)
+    if current is None:
+        return
+    if isinstance(current, _NotArray):
+        _fail(BAD_VALUE, "Cannot apply $pull to a non-array value")
+    kept = [element for element in current if not matches(element)]
+    if len(kept) != len(current):
+        _set_path(doc, parts, kept)
 
 
-def _apply_addtoset(doc: Document, parts: list[str], value: Any, is_insert: bool) -> None:
-    container = _parent_for_write(doc, parts)
-    last = parts[-1]
-    arr, present = _read_field(container, last)
-
-    if not present:
-        arr = []
-        _write_field(container, last, arr)
-    elif not isinstance(arr, list):
-        raise WriteFailure(
-            TYPE_MISMATCH,
-            f"Cannot apply $addToSet to a non-array field. Field named '{last}' has "
-            f"non-array type {bson_type_name(arr)}",
-        )
-
-    if isinstance(value, Mapping) and "$each" in value:
-        items = [copy_value(encode_value(v)) for v in value["$each"]]
-    else:
-        items = [copy_value(encode_value(value))]
-
-    for item in items:
-        if not any(values_equal(existing, item) for existing in arr):
-            arr.append(item)
+def _apply_pull_all(doc: Document, parts: list[str], values: list[Any]) -> None:
+    current = _array_for_write(doc, parts, create=False)
+    if current is None:
+        return
+    if isinstance(current, _NotArray):
+        _fail(BAD_VALUE, "Cannot apply $pull to a non-array value")
+    kept = [e for e in current if not any(values_equal(e, v) for v in values)]
+    if len(kept) != len(current):
+        _set_path(doc, parts, kept)
 
 
-# ══════════════════════════════════════════════════════════════════ dispatch table
-
-
-_DISPATCH: dict[str, Any] = {
+_APPLY: dict[str, Callable[[Document, list[str], Any], None]] = {
     "$set": _apply_set,
+    "$setOnInsert": _apply_set,
     "$unset": _apply_unset,
-    "$setOnInsert": _apply_set_on_insert,
-    "$inc": _apply_inc,
-    "$mul": _apply_mul,
-    "$min": _apply_min,
-    "$max": _apply_max,
-    "$rename": _apply_rename,
-    "$currentDate": _apply_currentdate,
+    "$inc": _arithmetic("$inc", numbers.add),
+    "$mul": _arithmetic("$mul", numbers.multiply),
+    "$min": _extreme(lambda r: r < 0),
+    "$max": _extreme(lambda r: r > 0),
+    "$currentDate": _apply_current_date,
     "$bit": _apply_bit,
     "$push": _apply_push,
+    "$addToSet": _apply_add_to_set,
     "$pop": _apply_pop,
     "$pull": _apply_pull,
-    "$pullAll": _apply_pullall,
-    "$addToSet": _apply_addtoset,
+    "$pullAll": _apply_pull_all,
 }
 
 
-# ══════════════════════════════════════════════════════════════════ pipeline updates
+# --------------------------------------------------------------------------- pipeline updates
+
+_PIPELINE_STAGES = ("$set", "$addFields", "$unset", "$replaceWith", "$replaceRoot")
+_REMOVE = object()  # sentinel: "$$REMOVE" removes the field
 
 
 class PipelineUpdate:
-    """An update expressed as a list of aggregation stages."""
+    """An update expressed as a list of aggregation stages.
+
+    Exposes the same interface as :class:`CompiledUpdate` so the write path can treat
+    both uniformly. Pipeline updates never use the positional ``$`` operator.
+    """
+
+    uses_positional = False
 
     def __init__(self, stages: list[Mapping[str, Any]]) -> None:
         self.stages = stages
 
-    def apply(self, doc: Document, is_insert: bool) -> Document:
+    def apply(self, doc: Document, is_insert: bool, positional: int | None = None) -> Document:
         """Apply each stage in sequence and return the new document."""
         new: Document = copy_value(doc)
         for stage in self.stages:
             new = _apply_pipeline_stage(new, stage)
-        # Preserve _id immutability.
-        if "_id" in doc and ("_id" not in new or not identical(new["_id"], doc["_id"])):
-            raise WriteFailure(IMMUTABLE_FIELD, IMMUTABLE_ID_MESSAGE)
+        _check_id(new, doc.get("_id", MISSING))
         return new
 
 
 def compile_pipeline_update(stages: list[Any]) -> PipelineUpdate:
-    """Validate and compile a pipeline-style update (list of stage documents)."""
-    _PIPELINE_OPS = {"$set", "$addFields", "$unset", "$replaceWith", "$replaceRoot"}
+    """Validate a pipeline-style update (a list of stage documents)."""
     for stage in stages:
         if not isinstance(stage, Mapping):
-            raise WriteFailure(
+            _fail(FAILED_TO_PARSE, "Each element of the pipeline update must be an object")
+        if len(stage) != 1:
+            _fail(FAILED_TO_PARSE, "A pipeline stage specification object must have exactly one field.")
+        name = next(iter(stage))
+        if name not in _PIPELINE_STAGES:
+            _fail(
                 FAILED_TO_PARSE,
-                "Each element of the pipeline update must be an object",
-            )
-        if not stage:
-            raise WriteFailure(FAILED_TO_PARSE, "A pipeline stage specification object must have exactly one field.")
-        op = next(iter(stage))
-        if op not in _PIPELINE_OPS:
-            raise WriteFailure(
-                FAILED_TO_PARSE,
-                f"Unrecognized pipeline update stage: '{op}'. Supported stages are "
-                f"{sorted(_PIPELINE_OPS)}",
+                f"Unrecognized pipeline update stage: '{name}'. Supported stages are "
+                f"{sorted(_PIPELINE_STAGES)}",
             )
     return PipelineUpdate(list(stages))
 
 
 def _apply_pipeline_stage(doc: Document, stage: Mapping[str, Any]) -> Document:
-    op = next(iter(stage))
-    arg = stage[op]
+    name = next(iter(stage))
+    argument = stage[name]
 
-    if op in ("$set", "$addFields"):
-        if not isinstance(arg, Mapping):
-            raise WriteFailure(FAILED_TO_PARSE, f"{op} argument must be a document")
+    if name in ("$set", "$addFields"):
+        if not isinstance(argument, Mapping):
+            _fail(FAILED_TO_PARSE, f"{name} argument must be a document")
         new = copy_value(doc)
-        for field, expr in arg.items():
+        for field, expr in argument.items():
             value = _eval_simple_expr(expr, doc)
             if value is _REMOVE:
                 _unset_path(new, field.split("."))
@@ -1038,58 +1041,47 @@ def _apply_pipeline_stage(doc: Document, stage: Mapping[str, Any]) -> Document:
                 _set_path(new, field.split("."), copy_value(encode_value(value)))
         return new
 
-    if op == "$unset":
+    if name == "$unset":
         new = copy_value(doc)
-        fields = arg if isinstance(arg, list) else [arg]
+        fields = argument if isinstance(argument, list) else [argument]
         for field in fields:
             _unset_path(new, str(field).split("."))
         return new
 
-    if op in ("$replaceWith", "$replaceRoot"):
-        if op == "$replaceRoot":
-            if not isinstance(arg, Mapping) or "newRoot" not in arg:
-                raise WriteFailure(FAILED_TO_PARSE, "$replaceRoot requires 'newRoot'")
-            arg = arg["newRoot"]
-        replacement = _eval_simple_expr(arg, doc)
-        if not isinstance(replacement, dict):
-            raise WriteFailure(
-                TYPE_MISMATCH,
-                f"{op}: argument must evaluate to a document",
-            )
-        new = copy_value(replacement)
-        if "_id" not in new and "_id" in doc:
-            new["_id"] = doc["_id"]
-        return new
-
-    return copy_value(doc)
-
-
-_REMOVE = object()  # sentinel: "remove this field"
+    # $replaceWith / $replaceRoot
+    if name == "$replaceRoot":
+        if not isinstance(argument, Mapping) or "newRoot" not in argument:
+            _fail(FAILED_TO_PARSE, "$replaceRoot requires 'newRoot'")
+        argument = argument["newRoot"]
+    replacement = _eval_simple_expr(argument, doc)
+    if not isinstance(replacement, dict):
+        _fail(TYPE_MISMATCH, f"{name}: argument must evaluate to a document")
+    new = copy_value(replacement)
+    if "_id" not in new and "_id" in doc:
+        new["_id"] = doc["_id"]
+    return new
 
 
 def _eval_simple_expr(expr: Any, doc: Document) -> Any:
     """Evaluate a simple expression inside a pipeline update stage.
 
     Supports field references (``"$field"``), ``$$REMOVE``, literal values, and nested
-    documents of expressions.  Full aggregation expression support arrives with J17.
+    documents of expressions. Full aggregation expression support arrives with J17.
     """
     if expr == "$$REMOVE":
         return _REMOVE
     if isinstance(expr, str) and expr.startswith("$"):
-        # Field reference.
-        field_path = expr[1:]
-        value, found = _get_nested(doc, field_path.split("."))
-        return value if found else None
+        value = _get(doc, expr[1:].split("."))
+        return None if value is MISSING else value
     if isinstance(expr, Mapping):
-        # Could be an operator doc or a literal doc whose values are expressions.
         if expr and next(iter(expr)).startswith("$"):
-            # Operator – fall back to literal for now (J17 handles full pipeline exprs).
+            # Operator expression: treated as a literal until J17 adds the evaluator.
             return expr
-        return {k: _eval_simple_expr(v, doc) for k, v in expr.items()}
+        return {key: _eval_simple_expr(value, doc) for key, value in expr.items()}
     return expr
 
 
-# ══════════════════════════════════════════════════════════════════════════ upserts
+# --------------------------------------------------------------------------- upserts
 
 
 def upsert_seed(spec: Mapping[str, Any]) -> Document:
@@ -1115,3 +1107,4 @@ def _collect_equalities(spec: Mapping[str, Any], seed: Document) -> None:
         if isinstance(condition, re.Pattern):
             continue
         _set_path(seed, key.split("."), copy_value(condition))
+

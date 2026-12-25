@@ -249,7 +249,7 @@ class TestBit:
         c.insert_one({"_id": 1, "v": 1.5})
         with pytest.raises(WriteError) as exc:
             c.update_one({"_id": 1}, {"$bit": {"v": {"and": 1}}})
-        assert exc.value.code == 14
+        assert exc.value.code == 2  # BadValue, as mongod reports
 
     def test_invalid_op_key_raises(self, client: JumonjiClient[Any]) -> None:
         c = client.db.c
@@ -281,7 +281,7 @@ class TestPush:
         c.insert_one({"_id": 1, "v": 42})
         with pytest.raises(WriteError) as exc:
             c.update_one({"_id": 1}, {"$push": {"v": 1}})
-        assert exc.value.code == 14
+        assert exc.value.code == 2  # BadValue, as mongod reports
 
     def test_each_pushes_multiple_values(self, coll: Any) -> None:
         coll.update_one({"_id": 3}, {"$push": {"tags": {"$each": ["x", "y"]}}})
@@ -368,7 +368,7 @@ class TestPop:
         c.insert_one({"_id": 1, "arr": [1, 2]})
         with pytest.raises(WriteError) as exc:
             c.update_one({"_id": 1}, {"$pop": {"arr": 0}})
-        assert exc.value.code == 2
+        assert exc.value.code == 9  # FailedToParse, as mongod reports
 
 
 # ═══════════════════════════════════════════════════════════════════════ $pull
@@ -406,7 +406,7 @@ class TestPull:
         c.insert_one({"_id": 1, "v": "text"})
         with pytest.raises(WriteError) as exc:
             c.update_one({"_id": 1}, {"$pull": {"v": "text"}})
-        assert exc.value.code == 14
+        assert exc.value.code == 2  # BadValue, as mongod reports
 
     def test_pull_document_condition(self, client: JumonjiClient[Any]) -> None:
         c = client.db.c
@@ -449,7 +449,7 @@ class TestPullAll:
         c.insert_one({"_id": 1, "v": "text"})
         with pytest.raises(WriteError) as exc:
             c.update_one({"_id": 1}, {"$pullAll": {"v": ["text"]}})
-        assert exc.value.code == 14
+        assert exc.value.code == 2  # BadValue, as mongod reports
 
     def test_uses_bson_equality(self, client: JumonjiClient[Any]) -> None:
         # int 1 and float 1.0 are BSON-equal; both should be removed.
@@ -492,13 +492,13 @@ class TestAddToSet:
         c.insert_one({"_id": 1, "v": 5})
         with pytest.raises(WriteError) as exc:
             c.update_one({"_id": 1}, {"$addToSet": {"v": 1}})
-        assert exc.value.code == 14
+        assert exc.value.code == 2  # BadValue, as mongod reports
 
     def test_non_array_each_raises(self, client: JumonjiClient[Any]) -> None:
         c = client.db.c
         with pytest.raises(WriteError) as exc:
             c.update_one({}, {"$addToSet": {"v": {"$each": "not-a-list"}}})
-        assert exc.value.code == 2
+        assert exc.value.code == 14  # TypeMismatch, as mongod reports
 
     def test_bson_equality_prevents_duplicate(self, client: JumonjiClient[Any]) -> None:
         # int 1 and float 1.0 are BSON-equal.
@@ -517,25 +517,16 @@ class TestPositional:
         c = client.db.c
         c.insert_one({"_id": 1, "scores": [80, 95, 70]})
         # $ targets the first element that matched in the query predicate.
-        # Because match position threading is not implemented, $ maps to index 0.
-        c.update_one({"_id": 1, "scores": 80}, {"$set": {"scores.$": 100}})
-        assert c.find_one({"_id": 1})["scores"][0] == 100
+        c.update_one({"_id": 1, "scores": 95}, {"$set": {"scores.$": 100}})
+        assert c.find_one({"_id": 1})["scores"] == [80, 100, 70]
 
-    def test_all_positional_resolves_to_first_element(self, client: JumonjiClient[Any]) -> None:
-        # $[] full expansion (apply to all elements) is a known partial implementation:
-        # the operator currently resolves to index 0. Document this as the current
-        # behaviour so the test acts as a regression guard.
+    def test_all_positional_updates_every_element(self, client: JumonjiClient[Any]) -> None:
         c = client.db.c
         c.insert_one({"_id": 1, "scores": [1, 2, 3]})
         c.update_one({"_id": 1}, {"$inc": {"scores.$[]": 10}})
-        result = c.find_one({"_id": 1})["scores"]
-        # Only the first element is updated in the current implementation.
-        assert result[0] == 11
+        assert c.find_one({"_id": 1})["scores"] == [11, 12, 13]
 
-    def test_filtered_positional_resolves_to_first_element(self, client: JumonjiClient[Any]) -> None:
-        # $[elem] with array_filters is a known partial implementation:
-        # the operator currently resolves to index 0. Document this as the current
-        # behaviour so the test acts as a regression guard.
+    def test_filtered_positional_updates_matching_elements(self, client: JumonjiClient[Any]) -> None:
         c = client.db.c
         c.insert_one({"_id": 1, "scores": [10, 25, 15, 30]})
         c.update_one(
@@ -543,17 +534,13 @@ class TestPositional:
             {"$inc": {"scores.$[elem]": 100}},
             array_filters=[{"elem": {"$gte": 20}}],
         )
-        result = c.find_one({"_id": 1})["scores"]
-        # Only index 0 is modified in the current implementation.
-        assert result[0] == 110
+        assert c.find_one({"_id": 1})["scores"] == [10, 125, 15, 130]
 
     def test_positional_path_in_nested_array(self, client: JumonjiClient[Any]) -> None:
-        # $[] on a nested path also resolves to index 0 currently.
         c = client.db.c
         c.insert_one({"_id": 1, "a": {"b": [1, 2, 3]}})
         c.update_one({"_id": 1}, {"$set": {"a.b.$[]": 0}})
-        result = c.find_one({"_id": 1})["a"]["b"]
-        assert result[0] == 0  # only first element updated
+        assert c.find_one({"_id": 1})["a"]["b"] == [0, 0, 0]
 
 
 # ═══════════════════════════════════════════════════════════════════════ pipeline-style updates
