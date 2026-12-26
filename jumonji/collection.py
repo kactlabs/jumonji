@@ -19,13 +19,14 @@ from jumonji._codes import (
     command_failure,
 )
 from jumonji._match import compile_filter
-from jumonji._query import resolve
+from jumonji._query import compile_projection, resolve
 from jumonji._store import ID_INDEX_NAME, CollectionData, IndexSpec
 from jumonji._update import validate_replacement, validate_update_spec
 from jumonji._values import Document, copy_value, decode_value, encode_document
 from jumonji._writes import (
     BulkOp,
     execute_delete,
+    execute_find_and_modify,
     execute_insert,
     execute_update,
     prepare_insert,
@@ -73,6 +74,13 @@ _MAPPING_TYPE_ERROR = (
     "must be an instance of dict, bson.son.SON, or any other type that inherits from "
     "collections.Mapping"
 )
+
+
+class ReturnDocument:
+    """Which version of the document ``find_one_and_*`` returns, as in PyMongo."""
+
+    BEFORE = False
+    AFTER = True
 
 
 def _check_mapping(name: str, value: Any) -> None:
@@ -778,14 +786,128 @@ class Collection(Generic[_DocumentType]):
             return dict(info.get("options", {}))
         return {}
 
-    def find_one_and_update(self, *args: Any, **kwargs: Any) -> NoReturn:
-        raise UnsupportedFeature("find_one_and_update()", "J06")
+    # ---- find and modify
 
-    def find_one_and_replace(self, *args: Any, **kwargs: Any) -> NoReturn:
-        raise UnsupportedFeature("find_one_and_replace()", "J06")
+    def _find_and_modify(
+        self,
+        method: str,
+        filter: Any,
+        update: Mapping[str, Any] | list | None,
+        projection: Mapping[str, Any] | Iterable[str] | None,
+        sort: Any,
+        upsert: bool,
+        return_document: Any,
+        replacement: bool,
+        array_filters: Sequence[Mapping[str, Any]] | None,
+        hint: Any,
+        session: Any,
+        let: Mapping[str, Any] | None,
+        kwargs: dict[str, Any],
+    ) -> _DocumentType | None:
+        _check_mapping("filter", filter)
+        if not isinstance(return_document, bool):
+            raise TypeError(
+                "return_document must be ReturnDocument.BEFORE or ReturnDocument.AFTER, "
+                f"not {type(return_document)}"
+            )
+        if not isinstance(upsert, bool):
+            raise TypeError("upsert must be True or False")
+        _reject_common(session, kwargs.pop("collation", None), hint)
+        # Server-side time limits and validation bypass have no effect on an in-memory store.
+        for ignored in ("maxTimeMS", "bypassDocumentValidation"):
+            kwargs.pop(ignored, None)
+        for name in kwargs:
+            raise UnsupportedFeature(f"{method}(..., {name}=...)", "J06")
+        projector = compile_projection(projection)
+        sort_spec = index_list(sort) if sort is not None else None
+        spec = encode_document(filter)
+        encoded: Any = None
+        if isinstance(update, list):
+            encoded = update
+        elif update is not None:
+            encoded = encode_document(update)
+        variables = evaluate_let(let)
+        filters = list(array_filters) if array_filters is not None else None
+        with self._lock():
+            self.__database.client._check_open()
+            try:
+                result = execute_find_and_modify(
+                    self._data,
+                    self._ensure_data,
+                    spec,
+                    encoded,
+                    sort=sort_spec,
+                    upsert=upsert,
+                    replacement=replacement,
+                    return_new=return_document,
+                    ns=self.full_name,
+                    variables=variables,
+                    array_filters=filters,
+                )
+            except WriteFailure as failure:
+                raise failure.to_command_exception() from None
+        if result is None:
+            return None
+        return self._decode(projector(result) if projector else result)
 
-    def find_one_and_delete(self, *args: Any, **kwargs: Any) -> NoReturn:
-        raise UnsupportedFeature("find_one_and_delete()", "J06")
+    def find_one_and_delete(
+        self,
+        filter: Mapping[str, Any],
+        projection: Mapping[str, Any] | Iterable[str] | None = None,
+        sort: Any | None = None,
+        hint: Any | None = None,
+        session: Any | None = None,
+        let: Mapping[str, Any] | None = None,
+        comment: Any | None = None,
+        **kwargs: Any,
+    ) -> _DocumentType | None:
+        return self._find_and_modify(
+            "find_one_and_delete", filter, None, projection, sort, False,
+            ReturnDocument.BEFORE, False, None, hint, session, let, kwargs,
+        )
+
+    def find_one_and_replace(
+        self,
+        filter: Mapping[str, Any],
+        replacement: Mapping[str, Any],
+        projection: Mapping[str, Any] | Iterable[str] | None = None,
+        sort: Any | None = None,
+        upsert: bool = False,
+        return_document: bool = False,
+        hint: Any | None = None,
+        session: Any | None = None,
+        let: Mapping[str, Any] | None = None,
+        comment: Any | None = None,
+        **kwargs: Any,
+    ) -> _DocumentType | None:
+        validate_replacement(replacement)
+        return self._find_and_modify(
+            "find_one_and_replace", filter, replacement, projection, sort, upsert,
+            return_document, True, None, hint, session, let, kwargs,
+        )
+
+    def find_one_and_update(
+        self,
+        filter: Mapping[str, Any],
+        update: Mapping[str, Any] | list[Mapping[str, Any]],
+        projection: Mapping[str, Any] | Iterable[str] | None = None,
+        sort: Any | None = None,
+        upsert: bool = False,
+        return_document: bool = False,
+        array_filters: Sequence[Mapping[str, Any]] | None = None,
+        hint: Any | None = None,
+        session: Any | None = None,
+        let: Mapping[str, Any] | None = None,
+        comment: Any | None = None,
+        **kwargs: Any,
+    ) -> _DocumentType | None:
+        validate_update_spec(update)
+        if array_filters is not None and not isinstance(array_filters, list):
+            raise TypeError(f"array_filters must be a list, not {type(array_filters)}")
+        return self._find_and_modify(
+            "find_one_and_update", filter, update, projection, sort, upsert,
+            return_document, False, array_filters, hint, session, let, kwargs,
+        )
 
     def aggregate(self, *args: Any, **kwargs: Any) -> NoReturn:
         raise UnsupportedFeature("aggregate()", "J17")

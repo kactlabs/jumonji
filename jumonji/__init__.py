@@ -2,7 +2,7 @@
 
 from jumonji import errors
 from jumonji.client import JumonjiClient, MongoClient
-from jumonji.collection import Collection
+from jumonji.collection import Collection, ReturnDocument
 from jumonji.cursor import ASCENDING, DESCENDING, CommandCursor, Cursor
 from jumonji.database import Database
 from jumonji.decimal128 import Decimal128
@@ -51,6 +51,7 @@ __all__ = [
     "MongoClient",
     "ObjectId",
     "ReplaceOne",
+    "ReturnDocument",
     "Timestamp",
     "UpdateMany",
     "UpdateOne",

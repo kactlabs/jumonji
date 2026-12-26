@@ -22,10 +22,10 @@ class ReadWriteLock:
     """
 
     def __init__(self) -> None:
+        self._cond = threading.Condition(threading.Lock())
         self._readers = 0
-        self._writers = 0
-        self._read_ready = threading.Condition(threading.Lock())
-        self._write_ready = threading.Condition(threading.Lock())
+        self._writer_active = False
+        self._writers_waiting = 0
 
     @contextmanager
     def read_lock(self) -> Iterator[None]:
@@ -46,39 +46,33 @@ class ReadWriteLock:
             self._release_write()
 
     def _acquire_read(self) -> None:
-        with self._read_ready:
-            # Wait while any writer holds or waits for the lock
-            while self._writers > 0:
-                self._read_ready.wait()
+        with self._cond:
+            # Wait while a writer holds the lock or is waiting for it.
+            while self._writer_active or self._writers_waiting:
+                self._cond.wait()
             self._readers += 1
 
     def _release_read(self) -> None:
-        with self._read_ready:
+        with self._cond:
             self._readers -= 1
-            # If this was the last reader, notify waiting writers
             if self._readers == 0:
-                with self._write_ready:
-                    self._write_ready.notify()
+                self._cond.notify_all()
 
     def _acquire_write(self) -> None:
-        # First mark that a writer is waiting
-        with self._write_ready:
-            self._writers += 1
-        
-        # Then wait for all readers to finish
-        with self._read_ready:
-            # Block new readers
-            while self._readers > 0:
-                # Temporarily release to let readers finish
-                self._read_ready.wait_for(lambda: self._readers == 0)
+        with self._cond:
+            self._writers_waiting += 1
+            try:
+                # Exclusive: wait for the current writer and all readers to finish.
+                while self._writer_active or self._readers:
+                    self._cond.wait()
+            finally:
+                self._writers_waiting -= 1
+            self._writer_active = True
 
     def _release_write(self) -> None:
-        with self._write_ready:
-            self._writers -= 1
-            if self._writers == 0:
-                # Notify all waiting readers
-                with self._read_ready:
-                    self._read_ready.notify_all()
+        with self._cond:
+            self._writer_active = False
+            self._cond.notify_all()
 
 
 class CollectionLockManager:
