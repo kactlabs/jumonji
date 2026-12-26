@@ -8,7 +8,7 @@ result counts are identical however a write is issued. Errors are raised as
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, MutableMapping
+from collections.abc import Callable, Hashable, Iterable, Mapping, MutableMapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -23,7 +23,7 @@ from jumonji._expr import Variables
 from jumonji._format import mongo_repr
 from jumonji._match import Predicate, compile_filter
 from jumonji._positional import positional_index
-from jumonji._query import sort_documents
+from jumonji._query import id_lookup_key, sort_documents
 from jumonji._store import CollectionData, check_id
 from jumonji._update import (
     IMMUTABLE_ID_MESSAGE,
@@ -64,6 +64,17 @@ def _compile_write_filter(spec: Document, variables: Variables | None) -> Predic
         return compile_filter(spec, variables)
     except OperationFailure as exc:
         raise from_operation_failure(exc) from None
+
+
+def _candidates(
+    data: CollectionData, spec: Mapping[str, Any]
+) -> Iterable[tuple[Hashable, Document]]:
+    """Documents a filter can match: one hash lookup for a literal ``_id``, else a scan."""
+    key = id_lookup_key(spec)
+    if key is None:
+        return data.iter_docs()
+    doc = data.docs.get(key)
+    return [(key, doc)] if doc is not None else []
 
 
 # --------------------------------------------------------------------------- single operations
@@ -116,7 +127,7 @@ def execute_update(
     try:
         data = get()
         if data is not None:
-            for doc_key, doc in data.iter_docs():
+            for doc_key, doc in _candidates(data, spec):
                 if not predicate(doc):
                     continue
                 outcome.matched += 1
@@ -186,7 +197,7 @@ def execute_delete(
     if data is None:
         return 0
     deleted = 0
-    for doc_key, doc in data.iter_docs():
+    for doc_key, doc in _candidates(data, spec):
         if predicate(doc):
             data.delete(doc_key)
             deleted += 1
@@ -231,11 +242,11 @@ def execute_find_and_modify(
     target: Document | None = None
     if data is not None:
         if sort:
-            matches = [doc for _, doc in data.iter_docs() if predicate(doc)]
+            matches = [doc for _, doc in _candidates(data, spec) if predicate(doc)]
             if matches:
                 target = sort_documents(matches, sort, ns)[0]
         else:
-            target = next((doc for _, doc in data.iter_docs() if predicate(doc)), None)
+            target = next((doc for _, doc in _candidates(data, spec) if predicate(doc)), None)
     try:
         if target is None:
             if update is None or not upsert:

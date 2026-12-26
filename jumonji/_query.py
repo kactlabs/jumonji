@@ -3,15 +3,27 @@
 from __future__ import annotations
 
 import functools
-from collections.abc import Callable, Iterable, Mapping, Sequence
+import re
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from typing import Any
 
 from jumonji._codes import command_failure
-from jumonji._compare import UNDEFINED, compare
+from jumonji._compare import UNDEFINED, compare, hashable
 from jumonji._format import mongo_repr
+from jumonji._match import _is_operator_document
 from jumonji.errors import UnsupportedFeature
 
 SortSpec = list[tuple[str, int]]
+
+
+def id_lookup_key(spec: Mapping[str, Any]) -> Hashable | None:
+    """The ``CollectionData.docs`` key for a literal top-level ``_id`` clause, if any."""
+    if "_id" not in spec:
+        return None
+    value = spec["_id"]
+    if isinstance(value, re.Pattern) or _is_operator_document(value):
+        return None
+    return hashable(value)
 
 
 # --------------------------------------------------------------------------- paths

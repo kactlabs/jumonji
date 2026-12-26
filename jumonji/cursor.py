@@ -11,7 +11,7 @@ from jumonji._codes import FAILED_TO_PARSE, command_failure
 from jumonji._compare import compare
 from jumonji._expr import compile_expression
 from jumonji._match import compile_filter
-from jumonji._query import compile_projection, resolve, sort_documents
+from jumonji._query import compile_projection, id_lookup_key, resolve, sort_documents
 from jumonji._values import Document, copy_value, encode_document, encode_value
 from jumonji.errors import InvalidOperation, UnsupportedFeature
 
@@ -285,20 +285,27 @@ class Cursor(Generic[_DocumentType]):
 
     # ---- execution
 
-    def __compiled_predicate(self) -> Callable[[Mapping[str, Any]], bool]:
+    def __compiled_predicate(
+        self,
+    ) -> tuple[Callable[[Mapping[str, Any]], bool], Mapping[str, Any]]:
+        encoded = encode_document(self.__filter)
         if self.__predicate is None:
             variables = evaluate_let(self.__let)
-            self.__predicate = compile_filter(encode_document(self.__filter), variables)
-        return self.__predicate
+            self.__predicate = compile_filter(encoded, variables)
+        return self.__predicate, encoded
 
     def __matching_documents(self) -> list[Document]:
-        predicate = self.__compiled_predicate()
+        predicate, encoded_filter = self.__compiled_predicate()
         collection = self.__collection
         # Use read lock for query operations - allows concurrent reads
         with collection._read_lock():
             data = collection._data()
             if data is None:
                 return []
+            key = id_lookup_key(encoded_filter)
+            if key is not None:
+                doc = data.docs.get(key)
+                return [doc] if doc is not None and predicate(doc) else []
             # iter_docs() returns snapshots - no need to copy again
             docs = [doc for _, doc in data.iter_docs() if predicate(doc)]
         return docs
