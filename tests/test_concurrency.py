@@ -627,5 +627,31 @@ class TestPerformanceCharacteristics:
         assert timestamps["coll2_start"] < timestamps["coll1_end"]
 
 
+class TestWriteLockExclusive:
+    """Two writers on one collection must never run at the same time."""
+
+    def test_concurrent_inc_loses_no_updates(self):
+        import sys
+
+        client = JumonjiClient()
+        coll = client.test.counter
+        coll.insert_one({"_id": "seq", "n": 0})
+        old_interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-4)  # switch threads often so a race shows up reliably
+        try:
+            def worker():
+                for _ in range(300):
+                    coll.update_one({"_id": "seq"}, {"$inc": {"n": 1}})
+
+            threads = [threading.Thread(target=worker) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        finally:
+            sys.setswitchinterval(old_interval)
+        assert coll.find_one({"_id": "seq"})["n"] == 2400
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

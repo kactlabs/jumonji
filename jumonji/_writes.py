@@ -18,11 +18,12 @@ from jumonji._codes import (
     WriteFailure,
     from_operation_failure,
 )
-from jumonji._compare import identical
+from jumonji._compare import hashable, identical
 from jumonji._expr import Variables
 from jumonji._format import mongo_repr
 from jumonji._match import Predicate, compile_filter
 from jumonji._positional import positional_index
+from jumonji._query import sort_documents
 from jumonji._store import CollectionData, check_id
 from jumonji._update import (
     IMMUTABLE_ID_MESSAGE,
@@ -192,6 +193,75 @@ def execute_delete(
             if not multi:
                 break
     return deleted
+
+
+FIND_AND_MODIFY_PREFIX = "Plan executor error during findAndModify :: caused by :: "
+
+
+def execute_find_and_modify(
+    get: DataGetter,
+    ensure: DataEnsurer,
+    spec: Document,
+    update: Document | list | None,
+    *,
+    sort: list[tuple[str, int]] | None,
+    upsert: bool,
+    replacement: bool,
+    return_new: bool,
+    ns: str,
+    variables: Variables | None = None,
+    array_filters: list[Mapping[str, Any]] | None = None,
+) -> Document | None:
+    """mongod's ``findAndModify``: change or remove the first match in ``sort`` order.
+
+    ``update=None`` removes the document. Returns the document before the change, or
+    after it when ``return_new`` is true, or ``None`` when nothing matched (and, for an
+    upsert, when ``return_new`` is false). Errors in the update document are raised
+    before any document is read, as for ``update_one``.
+    """
+    compiled: CompiledUpdate | PipelineUpdate | None = None
+    if isinstance(update, list):
+        compiled = compile_pipeline_update(update)
+    elif update is not None and not replacement:
+        compiled = compile_update(update, array_filters)
+    predicate = compile_filter(spec, variables)
+    if upsert:
+        ensure()
+    data = get()
+    target: Document | None = None
+    if data is not None:
+        if sort:
+            matches = [doc for _, doc in data.iter_docs() if predicate(doc)]
+            if matches:
+                target = sort_documents(matches, sort, ns)[0]
+        else:
+            target = next((doc for _, doc in data.iter_docs() if predicate(doc)), None)
+    try:
+        if target is None:
+            if update is None or not upsert:
+                return None
+            new = _upsert_doc(spec, update, compiled)
+            ensure().insert(new)
+            return new if return_new else None
+        assert data is not None
+        doc_key = hashable(target["_id"])
+        if update is None:
+            data.delete(doc_key)
+            return target
+        if compiled is None:
+            new = _replacement_doc(target, update)  # type: ignore[arg-type]
+        else:
+            index = (
+                positional_index(spec, target, variables or {})
+                if compiled.uses_positional
+                else None
+            )
+            new = compiled.apply(target, is_insert=False, positional=index)
+        if compiled is None or not identical(new, target):
+            data.replace(doc_key, new)
+        return new if return_new else target
+    except WriteFailure as failure:
+        raise failure.prefixed(FIND_AND_MODIFY_PREFIX) from None
 
 
 # --------------------------------------------------------------------------- bulk operations

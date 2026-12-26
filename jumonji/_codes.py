@@ -82,6 +82,10 @@ class WriteFailure(Exception):
             return DuplicateKeyError(self.errmsg, self.code, details)
         return WriteError(self.errmsg, self.code, details)
 
+    def to_command_exception(self) -> OperationFailure:
+        """The error a failed command such as ``findAndModify`` raises."""
+        return command_failure(self.code, self.errmsg, **self.extra)
+
 
 def from_operation_failure(exc: OperationFailure) -> WriteFailure:
     """Report a query-parse failure inside a write the way mongod does (as a write error)."""

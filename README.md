@@ -56,7 +56,15 @@ checks them against the installed `pymongo`.
 - **Collection**: `insert_one`, `insert_many`, `find`, `find_one`, `count_documents`,
   `estimated_document_count`, `update_one`, `update_many`, `replace_one`, `delete_one`,
   `delete_many`, `bulk_write`, `distinct`, `create_index`, `create_indexes`, `drop_index`,
-  `drop_indexes`, `list_indexes`, `index_information`, `drop`, `rename`, `options`.
+  `drop_indexes`, `list_indexes`, `index_information`, `drop`, `rename`, `options`,
+  `find_one_and_update`, `find_one_and_replace`, `find_one_and_delete`.
+- **Find and modify**: `find_one_and_*` atomically change or remove the first document
+  that matches, in `sort` order. They support `projection`, `upsert`, `let`, and for
+  updates `array_filters`, positional operators and pipeline updates. They return the
+  document before the change by default, or after it with
+  `return_document=ReturnDocument.AFTER` (import `ReturnDocument` from `jumonji`). Like
+  mongod's `findAndModify` command, errors raise `OperationFailure` or
+  `DuplicateKeyError` instead of `WriteError`.
 - **Bulk requests**: `InsertOne`, `UpdateOne`, `UpdateMany`, `ReplaceOne`, `DeleteOne`,
   `DeleteMany` (import them from `jumonji`).
 - **Cursor**: iteration, `next`, `to_list`, `sort`, `skip`, `limit`, `batch_size`,
