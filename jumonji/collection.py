@@ -104,6 +104,7 @@ def _reject_common(
     _reject("session", session, "J20")
     _reject("collation", collation, COLLATION_SPEC_ID)
     _reject("hint", hint, "J12")
+    _reject("let", let, "J18")
     _reject("sort", sort, "J06")
 
 
@@ -338,7 +339,7 @@ class Collection(Generic[_DocumentType]):
             encoded: Any = update
         else:
             encoded = encode_document(update)
-        variables = evaluate_let(let)
+        variables = evaluate_let(let)  # let is None here; every public caller rejects it via _reject_common first
         encoded_filters = _encode_array_filters(array_filters)
         outcome = self._write(
             lambda: execute_update(
@@ -424,7 +425,7 @@ class Collection(Generic[_DocumentType]):
     ) -> DeleteResult:
         _check_mapping("filter", filter)
         spec = encode_document(filter)
-        variables = evaluate_let(let)
+        variables = evaluate_let(let)  # let is None here; every public caller rejects it via _reject_common first
         deleted = self._write(
             lambda: execute_delete(self._data, spec, multi=multi, variables=variables)
         )
@@ -459,7 +460,7 @@ class Collection(Generic[_DocumentType]):
     def _run_bulk(
         self, ops: list[BulkOp], ordered: bool, let: Mapping[str, Any] | None = None
     ) -> dict[str, Any]:
-        variables = evaluate_let(let)
+        variables = evaluate_let(let)  # let is None here; bulk_write rejects it via _reject_common first
         with self._lock():
             self.__database.client._check_open()
             result = run_bulk(
@@ -527,7 +528,7 @@ class Collection(Generic[_DocumentType]):
         comment: Any | None = None,
         let: Mapping[str, Any] | None = None,
     ) -> BulkWriteResult:
-        _reject_common(session=session)
+        _reject_common(session=session, let=let)
         if not isinstance(requests, list):
             raise TypeError("requests must be a list")
         ops = [self._bulk_op(index, request) for index, request in enumerate(requests)]
@@ -812,7 +813,7 @@ class Collection(Generic[_DocumentType]):
             )
         if not isinstance(upsert, bool):
             raise TypeError("upsert must be True or False")
-        _reject_common(session, kwargs.pop("collation", None), hint)
+        _reject_common(session, kwargs.pop("collation", None), hint, let)
         # Server-side time limits and validation bypass have no effect on an in-memory store.
         for ignored in ("maxTimeMS", "bypassDocumentValidation"):
             kwargs.pop(ignored, None)
@@ -826,7 +827,7 @@ class Collection(Generic[_DocumentType]):
             encoded = update
         elif update is not None:
             encoded = encode_document(update)
-        variables = evaluate_let(let)
+        variables = evaluate_let(let)  # let is None here; _reject_common already raised if not
         filters = list(array_filters) if array_filters is not None else None
         with self._lock():
             self.__database.client._check_open()
