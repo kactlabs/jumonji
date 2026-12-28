@@ -610,6 +610,80 @@ class Collection(Generic[_DocumentType]):
                 values = [copy_value(v) for v in values]
         return [self._decode_value(v) for v in sort_unique(values)]
 
+    # ---- aggregation
+
+    def aggregate(
+        self,
+        pipeline: list[Mapping[str, Any]],
+        session: Any | None = None,
+        let: Mapping[str, Any] | None = None,
+        comment: Any | None = None,
+        **kwargs: Any,
+    ) -> CommandCursor:
+        """Execute an aggregation pipeline.
+        
+        Args:
+            pipeline: List of aggregation stages like [{"$match": {...}}, {"$group": {...}}]
+            session: Not supported yet (spec item J20)
+            let: Not supported yet (spec item J18)
+            comment: Ignored
+            **kwargs: Additional options (mostly ignored or raise errors if unsupported)
+        
+        Returns:
+            CommandCursor with the aggregation results
+        
+        Examples:
+            >>> # Count documents by category
+            >>> pipeline = [
+            ...     {"$group": {"_id": "$category", "count": {"$sum": 1}}}
+            ... ]
+            >>> results = collection.aggregate(pipeline)
+            >>> list(results)
+            
+            >>> # Complex pipeline with multiple stages
+            >>> pipeline = [
+            ...     {"$match": {"status": "active"}},
+            ...     {"$group": {"_id": "$department", "avg_salary": {"$avg": "$salary"}}},
+            ...     {"$sort": {"avg_salary": -1}},
+            ...     {"$limit": 10}
+            ... ]
+            >>> list(collection.aggregate(pipeline))
+        """
+        from jumonji._aggregate import compile_pipeline
+        
+        _reject_common(session=session, let=let)
+        kwargs.pop("maxTimeMS", None)
+        kwargs.pop("allowDiskUse", None)
+        kwargs.pop("batchSize", None)
+        
+        if kwargs:
+            raise command_failure(
+                40415, f"BSON field 'aggregate.{next(iter(kwargs))}' is an unknown field."
+            )
+        
+        # Get collection accessor for $lookup and $graphLookup
+        def get_collection(name: str) -> dict[Any, Document] | None:
+            coll_data = self.__database.client._store().get(self.__database.name, name)
+            return coll_data.docs if coll_data else None
+        
+        # Compile the pipeline
+        pipeline_fn = compile_pipeline(pipeline, get_collection=get_collection)
+        
+        # Execute pipeline
+        with self._read_lock():
+            self.__database.client._check_open()
+            data = self._data()
+            if data is None:
+                input_docs = []
+            else:
+                input_docs = [copy_value(doc) for _, doc in data.iter_docs()]
+        
+        result_docs = pipeline_fn(input_docs)
+        
+        # Decode and return as CommandCursor
+        decoded = [self._decode(doc) for doc in result_docs]
+        return CommandCursor(decoded)
+
     # ---- indexes
 
     def create_index(
@@ -909,9 +983,6 @@ class Collection(Generic[_DocumentType]):
             "find_one_and_update", filter, update, projection, sort, upsert,
             return_document, False, array_filters, hint, session, let, kwargs,
         )
-
-    def aggregate(self, *args: Any, **kwargs: Any) -> NoReturn:
-        raise UnsupportedFeature("aggregate()", "J17")
 
     def watch(self, *args: Any, **kwargs: Any) -> NoReturn:
         raise UnsupportedFeature("watch()", "J22")
