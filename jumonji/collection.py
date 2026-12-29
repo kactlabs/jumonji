@@ -104,7 +104,6 @@ def _reject_common(
     _reject("session", session, "J20")
     _reject("collation", collation, COLLATION_SPEC_ID)
     _reject("hint", hint, "J12")
-    _reject("let", let, "J18")
     _reject("sort", sort, "J06")
 
 

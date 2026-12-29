@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
@@ -262,8 +263,88 @@ class Cursor(Generic[_DocumentType]):
     def hint(self, index: Any) -> Self:
         raise UnsupportedFeature("Cursor.hint()", "J12")
 
-    def explain(self) -> _DocumentType:
-        raise UnsupportedFeature("Cursor.explain()", "J12")
+    def explain(self) -> dict[str, Any]:
+        """Return query execution diagnostics without consuming the cursor.
+
+        Runs the same filter → sort → skip → limit pipeline the cursor uses on
+        normal iteration, without touching ``__started``, ``__buffer`` or
+        ``__retrieved``.  The cursor can still be iterated normally afterwards.
+
+        The returned structure mirrors MongoDB's ``executionStats`` verbosity:
+
+        * ``queryPlanner.winningPlan.stage`` is always ``"COLLSCAN"`` because
+          Jumonji does not perform index-based query execution.
+        * ``executionStats.totalDocsExamined`` is the number of documents that
+          existed in the collection at the moment of the scan.  It is captured
+          in the same lock window as the filter pass, so it is always consistent
+          with the scan results even under concurrent writes.
+        * ``executionStats.totalKeysExamined`` is always ``0``.
+        * ``executionStats.nReturned`` reflects the full pipeline including
+          sort, skip and limit, matching what a real iteration would return.
+        * ``executionStats.executionTimeMillis`` covers the entire pipeline:
+          filter scan + sort + skip/limit arithmetic.
+        """
+        collection = self.__collection
+
+        # Time the entire pipeline — filter, sort, skip, limit — matching
+        # exactly what __execute() does (minus projection and decode, which
+        # are output-formatting steps that do not affect which documents are
+        # selected or counted).
+        t0 = time.monotonic()
+
+        # __scan() returns (matched, examined) under a single read-lock window,
+        # so examined_count is always consistent with the matched list.
+        matched, examined_count = self.__scan()
+
+        if self.__sort:
+            matched = sort_documents(matched, self.__sort, collection.full_name)
+        result_docs = matched
+        if self.__skip:
+            result_docs = result_docs[self.__skip:]
+        if self.__limit:
+            result_docs = result_docs[: abs(self.__limit)]
+
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+
+        n_returned = len(result_docs)
+
+        parsed_query: dict[str, Any] = dict(self.__filter)
+
+        winning_plan: dict[str, Any] = {
+            "stage": "COLLSCAN",
+            "direction": "forward",
+        }
+        if self.__filter:
+            winning_plan["filter"] = parsed_query
+
+        execution_stage: dict[str, Any] = {
+            "stage": "COLLSCAN",
+            "nReturned": n_returned,
+            "executionTimeMillisEstimate": elapsed_ms,
+            "docsExamined": examined_count,
+            "direction": "forward",
+        }
+        if self.__filter:
+            execution_stage["filter"] = parsed_query
+
+        return {
+            "queryPlanner": {
+                "namespace": collection.full_name,
+                "indexFilterSet": False,
+                "parsedQuery": parsed_query,
+                "winningPlan": winning_plan,
+                "rejectedPlans": [],
+            },
+            "executionStats": {
+                "executionSuccess": True,
+                "nReturned": n_returned,
+                "executionTimeMillis": elapsed_ms,
+                "totalKeysExamined": 0,
+                "totalDocsExamined": examined_count,
+                "executionStages": execution_stage,
+            },
+            "ok": 1.0,
+        }
 
     def collation(self, collation: Any) -> Self:
         raise UnsupportedFeature("Cursor.collation()", COLLATION_SPEC_ID)
@@ -291,17 +372,28 @@ class Cursor(Generic[_DocumentType]):
             self.__predicate = compile_filter(encode_document(self.__filter), variables)
         return self.__predicate
 
-    def __matching_documents(self) -> list[Document]:
+    def __scan(self) -> tuple[list[Document], int]:
+        """Scan the collection under a single read lock.
+
+        Returns ``(matched_docs, examined_count)`` where ``examined_count`` is
+        the number of stored documents that existed at the moment of the scan —
+        the same value ``totalDocsExamined`` should report for a COLLSCAN.  Both
+        are captured inside one lock window so they are always consistent with
+        each other, even if a concurrent writer modifies the collection.
+        """
         predicate = self.__compiled_predicate()
         collection = self.__collection
-        # Use read lock for query operations - allows concurrent reads
         with collection._read_lock():
             data = collection._data()
             if data is None:
-                return []
-            # iter_docs() returns snapshots - no need to copy again
-            docs = [doc for _, doc in data.iter_docs() if predicate(doc)]
-        return docs
+                return [], 0
+            examined = len(data.docs)
+            matched = [doc for _, doc in data.iter_docs() if predicate(doc)]
+        return matched, examined
+
+    def __matching_documents(self) -> list[Document]:
+        matched, _ = self.__scan()
+        return matched
 
     def __execute(self) -> None:
         self.__started = True
