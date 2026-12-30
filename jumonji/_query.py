@@ -9,6 +9,7 @@ from typing import Any
 from jumonji._codes import command_failure
 from jumonji._compare import UNDEFINED, compare
 from jumonji._format import mongo_repr
+from jumonji._slice import Slice, apply_slice, parse_slice
 from jumonji.errors import UnsupportedFeature
 
 SortSpec = list[tuple[str, int]]
@@ -51,16 +52,24 @@ def compile_projection(spec: Mapping[str, Any] | Iterable[str] | None) -> Projec
             raise TypeError("projection must be an instance of dict, a list, or None")
         spec = {field: 1 for field in spec}
     include_id = True
+    id_specified = False
     fields: dict[str, bool] = {}
+    slices: dict[str, Slice] = {}
     for field, flag in spec.items():
         if not isinstance(field, str):
             raise TypeError("projection keys must be strings")
+        if isinstance(flag, Mapping) and list(flag) == ["$slice"]:
+            slices[field] = parse_slice(flag["$slice"])
+            continue
         if isinstance(flag, (Mapping, str)):
             raise UnsupportedFeature(f"projection operator or expression on field {field!r}", "J17")
         if field == "_id":
             include_id = bool(flag)
+            id_specified = True
         else:
             fields[field] = bool(flag)
+    if slices:
+        return _slice_projector(fields, slices, include_id, id_specified)
     if not fields:
         if include_id:
             return None
@@ -77,6 +86,25 @@ def compile_projection(spec: Mapping[str, Any] | Iterable[str] | None) -> Projec
     if not include_id:
         tree["_id"] = True
     return _exclusion_projector(tree)
+
+
+def _slice_projector(
+    fields: dict[str, bool], slices: dict[str, Slice], include_id: bool, id_specified: bool
+) -> Projector:
+    _projection_tree([*fields, *slices])  # reject path collisions
+    inclusion = any(fields.values()) if fields else id_specified and include_id
+    base_spec = {**fields, "_id": include_id}
+    if inclusion:
+        base_spec.update(dict.fromkeys(slices, True))
+    base = compile_projection(base_spec)
+
+    def project(doc: Mapping[str, Any]) -> dict[str, Any]:
+        out = base(doc) if base else dict(doc)
+        for path, spec in slices.items():
+            out = apply_slice(out, path.split("."), spec)
+        return out
+
+    return project
 
 
 def _projection_tree(paths: list[str]) -> dict[str, Any]:
