@@ -166,7 +166,8 @@ def _stage_group(spec: Any) -> Stage:
         
         for doc in docs:
             key = group_key_expr(doc, {})
-            # Convert unhashable types to strings for grouping
+            if key is MISSING:
+                key = None
             hashable_key = _make_hashable(key)
             groups[hashable_key].append(doc)
         
@@ -694,6 +695,56 @@ def _compute_window_function(
 
 
 # ============================================================================
+# STAGE: $sortByCount - Group by expression, count matches, sort descending
+# ============================================================================
+
+
+def _stage_sort_by_count(spec: Any) -> Stage:
+    """$sortByCount: group by an expression, count documents per group, sort by count desc.
+
+    ``spec`` must be either:
+    - a ``$``-prefixed field path string (e.g. ``"$category"``), or
+    - a single-operator expression object (e.g. ``{"$toLower": "$status"}``).
+
+    Any other value raises FailedToParse, matching the behaviour of other stages.
+
+    Equivalent to::
+
+        [
+            {"$group": {"_id": <spec>, "count": {"$sum": 1}}},
+            {"$sort": {"count": -1}},
+        ]
+    """
+    # Validate: must be a $-prefixed string or a single-operator expression object.
+    if isinstance(spec, str):
+        if not spec.startswith("$"):
+            raise _fail(
+                FAILED_TO_PARSE,
+                "the argument to $sortByCount must be a field path, not a constant",
+            )
+    elif isinstance(spec, Mapping):
+        dollar_keys = [k for k in spec if k.startswith("$")]
+        if not dollar_keys or len(spec) != 1:
+            raise _fail(
+                FAILED_TO_PARSE,
+                "the argument to $sortByCount must be a field path or single operator expression",
+            )
+    else:
+        raise _fail(
+            FAILED_TO_PARSE,
+            "the argument to $sortByCount must be a field path or single operator expression",
+        )
+
+    group_stage = _stage_group({"_id": spec, "count": {"$sum": 1}})
+    sort_stage = _stage_sort({"count": -1})
+
+    def execute(docs: list[Document]) -> list[Document]:
+        return sort_stage(group_stage(docs))
+
+    return execute
+
+
+# ============================================================================
 # PIPELINE COMPILER
 # ============================================================================
 
@@ -706,6 +757,7 @@ _STAGE_BUILDERS: dict[str, Callable] = {
     "$skip": _stage_skip,
     "$unwind": _stage_unwind,
     "$setWindowFields": _stage_set_window_fields,
+    "$sortByCount": _stage_sort_by_count,
 }
 
 
