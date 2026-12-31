@@ -9,6 +9,7 @@ from typing import Any
 from jumonji._codes import command_failure
 from jumonji._compare import UNDEFINED, compare
 from jumonji._format import mongo_repr
+from jumonji._projection import apply_positional, elem_match_test, positional_test
 from jumonji._slice import Slice, apply_slice, parse_slice
 from jumonji.errors import UnsupportedFeature
 
@@ -43,7 +44,9 @@ def resolve(value: Any, parts: Sequence[str]) -> list[Any]:
 Projector = Callable[[Mapping[str, Any]], dict[str, Any]]
 
 
-def compile_projection(spec: Mapping[str, Any] | Iterable[str] | None) -> Projector | None:
+def compile_projection(
+    spec: Mapping[str, Any] | Iterable[str] | None, query: Mapping[str, Any] | None = None
+) -> Projector | None:
     """Compile a find() projection. Returns ``None`` when every field is returned."""
     if spec is None:
         return None
@@ -55,19 +58,28 @@ def compile_projection(spec: Mapping[str, Any] | Iterable[str] | None) -> Projec
     id_specified = False
     fields: dict[str, bool] = {}
     slices: dict[str, Slice] = {}
+    elem_matches: dict[str, Any] = {}
+    positional: list[str] = []
     for field, flag in spec.items():
         if not isinstance(field, str):
             raise TypeError("projection keys must be strings")
         if isinstance(flag, Mapping) and list(flag) == ["$slice"]:
             slices[field] = parse_slice(flag["$slice"])
             continue
+        if isinstance(flag, Mapping) and list(flag) == ["$elemMatch"]:
+            elem_matches[field] = flag["$elemMatch"]
+            continue
         if isinstance(flag, (Mapping, str)):
             raise UnsupportedFeature(f"projection operator or expression on field {field!r}", "J17")
-        if field == "_id":
+        if field.endswith(".$") and flag:
+            positional.append(field[:-2])
+        elif field == "_id":
             include_id = bool(flag)
             id_specified = True
         else:
             fields[field] = bool(flag)
+    if elem_matches or positional:
+        return _match_projector(fields, slices, elem_matches, positional, include_id, query)
     if slices:
         return _slice_projector(fields, slices, include_id, id_specified)
     if not fields:
@@ -102,6 +114,42 @@ def _slice_projector(
         out = base(doc) if base else dict(doc)
         for path, spec in slices.items():
             out = apply_slice(out, path.split("."), spec)
+        return out
+
+    return project
+
+
+def _match_projector(
+    fields: dict[str, bool],
+    slices: dict[str, Slice],
+    elem_matches: dict[str, Any],
+    positional: list[str],
+    include_id: bool,
+    query: Mapping[str, Any] | None,
+) -> Projector:
+    if len(positional) > 1 or (positional and elem_matches):
+        raise command_failure(2, "Only one positional or $elemMatch style projection is allowed with '$'")
+    if not all(fields.values()):
+        raise command_failure(2, "Cannot mix exclusion with $elemMatch or positional projection")
+    if any("." in name for name in elem_matches):
+        raise command_failure(2, "Cannot use $elemMatch projection on a nested field")
+    _projection_tree([*fields, *slices, *positional, *elem_matches])  # reject path collisions
+    base = _inclusion_projector(_projection_tree([*fields, *slices, *positional]), include_id)
+    element_tests = {name: elem_match_test(arg) for name, arg in elem_matches.items()}
+    position_tests = {path: positional_test(path, query) for path in positional}
+
+    def project(doc: Mapping[str, Any]) -> dict[str, Any]:
+        out = base(doc)
+        for path, spec in slices.items():
+            out = apply_slice(out, path.split("."), spec)
+        for path, test in position_tests.items():
+            out = apply_positional(out, path.split("."), test)
+        for name, test in element_tests.items():
+            value = doc.get(name)
+            if isinstance(value, list):
+                found = [element for element in value if test(element)][:1]
+                if found:
+                    out[name] = found
         return out
 
     return project
