@@ -1,0 +1,5 @@
+Implements the $slice projection operator for MongoDB-compatible queries.
+
+## Changes
+- Added `jumonji/_slice.py` with slice projection logic
+- Added tests in `tests/test_projection_slice.py`

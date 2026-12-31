@@ -161,7 +161,7 @@ class Cursor(Generic[_DocumentType]):
         self.__let = let
         self.__predicate: Callable[[Mapping[str, Any]], bool] | None = None
         self.__projection = projection
-        self.__projector = compile_projection(projection)
+        self.__projector = compile_projection(projection, encode_document(filter) if filter is not None else None)
         self.__skip = 0
         self.__limit = 0
         self.__sort: list[tuple[str, int]] | None = None

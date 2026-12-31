@@ -893,7 +893,7 @@ class Collection(Generic[_DocumentType]):
             kwargs.pop(ignored, None)
         for name in kwargs:
             raise UnsupportedFeature(f"{method}(..., {name}=...)", "J06")
-        projector = compile_projection(projection)
+        projector = compile_projection(projection, encode_document(filter) if filter is not None else None)
         sort_spec = index_list(sort) if sort is not None else None
         spec = encode_document(filter)
         encoded: Any = None
