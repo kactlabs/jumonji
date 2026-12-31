@@ -454,8 +454,6 @@ class TestCursor:
         with pytest.raises(UnsupportedFeature):
             coll.find().hint("x")
         with pytest.raises(UnsupportedFeature):
-            coll.find().explain()
-        with pytest.raises(UnsupportedFeature):
             coll.find({}, session=object())
 
     def test_counts(self, coll: Any) -> None:

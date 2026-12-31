@@ -69,7 +69,9 @@ checks them against the installed `pymongo`.
   `DeleteMany` (import them from `jumonji`).
 - **Cursor**: iteration, `next`, `to_list`, `sort`, `skip`, `limit`, `batch_size`,
   `max_time_ms`, `comment`, `allow_disk_use`, `clone`, `rewind`, `close`, `distinct`,
-  `cursor[i]` and `cursor[a:b]`.
+  `cursor[i]`, `cursor[a:b]`, and `explain()`.
+- **`explain()`**: returns a dictionary of query execution diagnostics without consuming
+  the cursor. See [Cursor.explain()](#cursorexplain) below.
 - **Query operators**: see J03 below.
 - **Update operators**: `$set $unset $inc $setOnInsert`, plus upserts.
 - **Projections**: inclusion and exclusion, including dotted paths.
@@ -198,6 +200,62 @@ filters, limits and skips, over every type. Each result must equal mongod's byte
 (a SHA-256 over the BSON of every returned document). mongod's answers are recorded in
 `tests/fixtures/sort_corpus_mongod.json`. Re-record them with
 `python tests/sort_corpus.py --record mongodb://localhost:27017`.
+
+## Cursor.explain()
+
+`Cursor.explain()` returns a dictionary of query execution diagnostics. It runs the same
+collection scan the cursor would perform on iteration, without consuming the cursor — the
+cursor can still be iterated normally afterwards.
+
+```python
+client = JumonjiClient()
+people = client.mydb.people
+people.insert_many([
+    {"name": "alice", "age": 30, "city": "London"},
+    {"name": "bob",   "age": 25, "city": "Paris"},
+    {"name": "carol", "age": 35, "city": "London"},
+])
+
+cursor = people.find({"city": "London"}).skip(0).limit(10)
+result = cursor.explain()
+
+# queryPlanner shows what Jumonji decided to do
+print(result["queryPlanner"]["winningPlan"]["stage"])   # "COLLSCAN"
+print(result["queryPlanner"]["namespace"])              # "mydb.people"
+
+# executionStats shows what actually happened
+stats = result["executionStats"]
+print(stats["nReturned"])          # 2
+print(stats["totalDocsExamined"])  # 3  (full collection — COLLSCAN examines everything)
+print(stats["totalKeysExamined"])  # 0  (no index used)
+print(stats["executionTimeMillis"])  # wall-clock milliseconds, e.g. 0
+
+# The cursor is still usable
+docs = list(cursor)   # returns the 2 matching documents
+```
+
+### Return structure
+
+| Key | Type | Description |
+| --- | ---- | ----------- |
+| `queryPlanner.namespace` | `str` | `"db.collection"` full name |
+| `queryPlanner.indexFilterSet` | `bool` | Always `False` |
+| `queryPlanner.parsedQuery` | `dict` | The filter document as supplied |
+| `queryPlanner.winningPlan.stage` | `str` | Always `"COLLSCAN"` |
+| `queryPlanner.winningPlan.direction` | `str` | Always `"forward"` |
+| `queryPlanner.winningPlan.filter` | `dict` | Present only when a non-empty filter was given |
+| `queryPlanner.rejectedPlans` | `list` | Always `[]` |
+| `executionStats.executionSuccess` | `bool` | Always `True` |
+| `executionStats.nReturned` | `int` | Documents returned after skip and limit |
+| `executionStats.executionTimeMillis` | `int` | Wall-clock time in milliseconds |
+| `executionStats.totalKeysExamined` | `int` | Always `0` (no index scans) |
+| `executionStats.totalDocsExamined` | `int` | Full collection size (COLLSCAN visits every document) |
+| `executionStats.executionStages` | `dict` | Per-stage breakdown (single COLLSCAN stage) |
+| `ok` | `float` | Always `1.0` |
+
+`stage` is always `"COLLSCAN"` because Jumonji does not use indexes for query execution.
+`totalDocsExamined` will always equal the collection size regardless of how selective the
+filter is, which accurately reflects the cost of a full collection scan.
 
 ## Behaviour notes
 
